@@ -700,6 +700,10 @@
    * @returns {{verts: Float32Array, tris: Uint32Array, carry: TypedArray[]}}
    */
   function refineMarked(verts, tris, marked, carry, adj) {
+    // Splits marked triangles 1->4 (and neighbours as needed so no T-junctions remain). Untouched
+    // triangles keep their order. Also returns the new adjacency, worked out only around the split
+    // region (rebuilding it for a 1.7M-triangle model took ~1.7 s per pass), and the new triangles that
+    // came from split ones (`fresh`), so a caller refining again only needs to look at those.
     const nT = tris.length / 3, nV = verts.length / 3;
     adj = adj || adjacency(tris, nV);
     const red = new Uint8Array(nT);
@@ -722,31 +726,66 @@
         if (n >= 0 && !red[n] && countSplit(n) >= 2) { red[n] = 1; stack.push(n); }
       }
     }
-    const v = Array.from(verts);
+    const v = new Float32Array((nV + split.size) * 3);
+    v.set(verts);
+    let nv = nV;
     for (const [k, _] of split) {
       const a = Math.floor(k / nV), b = k - a * nV;
-      split.set(k, v.length / 3);
-      v.push((verts[a * 3] + verts[b * 3]) / 2, (verts[a * 3 + 1] + verts[b * 3 + 1]) / 2, (verts[a * 3 + 2] + verts[b * 3 + 2]) / 2);
+      split.set(k, nv);
+      v[nv * 3] = (verts[a * 3] + verts[b * 3]) / 2; v[nv * 3 + 1] = (verts[a * 3 + 1] + verts[b * 3 + 1]) / 2; v[nv * 3 + 2] = (verts[a * 3 + 2] + verts[b * 3 + 2]) / 2;
+      nv++;
     }
-    const nt = [];
-    const src = [];
+    // how many children each triangle gets: only split triangles and their neighbours can have a split
+    // edge, so only those are looked up (a lookup for every triangle took most of the time)
+    const has = new Uint8Array(nT);
+    let total = nT;
+    const look = t => {
+      if (has[t] || t < 0) return;
+      const a = tris[t * 3], b = tris[t * 3 + 1], c = tris[t * 3 + 2];
+      const h = (split.has(key(a, b)) ? 1 : 0) + (split.has(key(b, c)) ? 1 : 0) + (split.has(key(c, a)) ? 1 : 0);
+      if (h) { has[t] = h; total += h === 3 ? 3 : 1; }
+    };
+    for (let t = 0; t < nT; t++) if (red[t]) { look(t); look(adj[t * 3]); look(adj[t * 3 + 1]); look(adj[t * 3 + 2]); }
+    const nt = new Uint32Array(total * 3), src = new Int32Array(total), newOf = new Int32Array(nT);
+    const fresh = [];
+    let o = 0;
+    const put = (x, y, z, t) => { nt[o * 3] = x; nt[o * 3 + 1] = y; nt[o * 3 + 2] = z; src[o] = t; return o++; };
     for (let t = 0; t < nT; t++) {
       const a = tris[t * 3], b = tris[t * 3 + 1], c = tris[t * 3 + 2];
+      if (!has[t]) { newOf[t] = put(a, b, c, t); continue; }
+      newOf[t] = -1;
       const mab = split.get(key(a, b)), mbc = split.get(key(b, c)), mca = split.get(key(c, a));
-      const has = (mab !== undefined) + (mbc !== undefined) + (mca !== undefined);
-      if (has === 0) { nt.push(a, b, c); src.push(t); }
-      else if (has === 3) { nt.push(a, mab, mca, mab, b, mbc, mca, mbc, c, mab, mbc, mca); src.push(t, t, t, t); }
-      else if (mab !== undefined) { nt.push(a, mab, c, mab, b, c); src.push(t, t); }
-      else if (mbc !== undefined) { nt.push(a, b, mbc, a, mbc, c); src.push(t, t); }
-      else { nt.push(a, b, mca, mca, b, c); src.push(t, t); }
+      if (has[t] === 3) fresh.push(put(a, mab, mca, t), put(mab, b, mbc, t), put(mca, mbc, c, t), put(mab, mbc, mca, t));
+      else if (mab !== undefined) fresh.push(put(a, mab, c, t), put(mab, b, c, t));
+      else if (mbc !== undefined) fresh.push(put(a, b, mbc, t), put(a, mbc, c, t));
+      else fresh.push(put(a, b, mca, t), put(mca, b, c, t));
     }
+    // adjacency: untouched pairs carry over; edges around the split region are matched by hashing
+    const NV = nv, nAdj = new Int32Array(total * 3).fill(-1), edges = new Map();
+    const ekey = (x, y) => (x < y ? x * NV + y : y * NV + x);
+    const addEdge = (t, e) => {
+      const k = ekey(nt[t * 3 + e], nt[t * 3 + (e + 1) % 3]), other = edges.get(k);
+      if (other === undefined) edges.set(k, t * 3 + e);
+      else if (other >= 0) { const ot = (other / 3) | 0, oe = other % 3; nAdj[t * 3 + e] = ot; nAdj[ot * 3 + oe] = t; edges.set(k, -1); }
+    };
+    for (let t = 0; t < nT; t++) {
+      const nt0 = newOf[t]; if (nt0 < 0) continue;
+      for (let e = 0; e < 3; e++) {
+        const n = adj[t * 3 + e];
+        if (n < 0) continue;
+        if (newOf[n] >= 0) nAdj[nt0 * 3 + e] = newOf[n];
+        else addEdge(nt0, e); // its neighbour was split: match against the new triangles
+      }
+    }
+    for (const t of fresh) for (let e = 0; e < 3; e++) addEdge(t, e);
     const outCarry = (carry || []).map(arr => {
-      const o = new arr.constructor(src.length);
-      for (let i = 0; i < src.length; i++) o[i] = arr[src[i]];
-      return o;
+      const out = new arr.constructor(total);
+      for (let i = 0; i < total; i++) out[i] = arr[src[i]];
+      return out;
     });
-    return { verts: new Float32Array(v), tris: Uint32Array.from(nt), carry: outCarry };
+    return { verts: v, tris: nt, carry: outCarry, adj: nAdj, fresh, src };
   }
+
 
   // Uniform 1->4 subdivision of the whole mesh. Paint carries to children.
   function subdivide(verts, tris, paint, extra) {
@@ -1130,13 +1169,35 @@
       box[i * 6] = x0; box[i * 6 + 1] = y0; box[i * 6 + 2] = z0; box[i * 6 + 3] = x1; box[i * 6 + 4] = y1; box[i * 6 + 5] = z1;
       gx0 = Math.min(gx0, x0); gy0 = Math.min(gy0, y0); gz0 = Math.min(gz0, z0); gx1 = Math.max(gx1, x1); gy1 = Math.max(gy1, y1); gz1 = Math.max(gz1, z1);
     }
-    return { n, box, all: [gx0, gy0, gz0, gx1, gy1, gz1] };
+    // a grid of the stroke's pieces, so a point is only tested against the pieces near it (a long
+    // stroke has hundreds; testing them all for every triangle was most of a stroke's finish time)
+    let grid = null, cell = 0;
+    if (n > 16) {
+      let maxR = 0;
+      for (let i = 0; i < n; i++) maxR = Math.max(maxR, caps[i * 8 + 3], caps[i * 8 + 7]);
+      cell = Math.max(0.5, maxR * 2);
+      grid = new Map();
+      for (let i = 0; i < n; i++) {
+        const b = i * 6;
+        const i0 = Math.floor(box[b] / cell), i1 = Math.floor(box[b + 3] / cell), j0 = Math.floor(box[b + 1] / cell), j1 = Math.floor(box[b + 4] / cell), k0 = Math.floor(box[b + 2] / cell), k1 = Math.floor(box[b + 5] / cell);
+        if ((i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1) > 4096) { grid = null; break; } // a huge piece: skip the grid
+        for (let ii = i0; ii <= i1; ii++) for (let jj = j0; jj <= j1; jj++) for (let kk = k0; kk <= k1; kk++) {
+          const key = Math.imul(ii, 73856093) ^ Math.imul(jj, 19349663) ^ Math.imul(kk, 83492791); // a shared key only adds candidates
+          let l = grid.get(key); if (!l) grid.set(key, l = []); if (l[l.length - 1] !== i) l.push(i);
+        }
+      }
+    }
+    return { n, box, all: [gx0, gy0, gz0, gx1, gy1, gz1], grid, cell };
   }
   function insideCaps(caps, info, x, y, z) {
     const a = info.all;
     if (x < a[0] || x > a[3] || y < a[1] || y > a[4] || z < a[2] || z > a[5]) return false;
     const B = info.box;
-    for (let i = 0; i < info.n; i++) {
+    let list = null;
+    if (info.grid) { const c = info.cell; list = info.grid.get(Math.imul(Math.floor(x / c), 73856093) ^ Math.imul(Math.floor(y / c), 19349663) ^ Math.imul(Math.floor(z / c), 83492791)); if (!list) return false; }
+    const m = list ? list.length : info.n;
+    for (let j = 0; j < m; j++) {
+      const i = list ? list[j] : j;
       const b = i * 6;
       if (x < B[b] || x > B[b + 3] || y < B[b + 1] || y > B[b + 4] || z < B[b + 2] || z > B[b + 5]) continue;
       const o = i * 8, ax = caps[o], ay = caps[o + 1], az = caps[o + 2];
@@ -1152,38 +1213,126 @@
   }
   // Refine the mesh where the stroke's outline crosses triangles, so the painted edge can follow
   // the round brush shape instead of whole triangles. Returns { verts, tris, carry, limited }.
-  function refineAlongCaps(verts, tris, carry, caps, target, maxTris) {
-    let V = verts, T = tris, Cr = carry, limited = false;
-    if (!caps.length) return { verts: V, tris: T, carry: Cr, limited };
+  function refineAlongCaps(verts, tris, carry, caps, target, maxTris, adj) {
+    // Refines triangles along a stroke's edge. The first pass looks at every triangle (a quick box
+    // test rules out nearly all); later passes only at triangles that came from the last split.
+    // Pass the mesh's adjacency to save rebuilding it; the result's adj (null if nothing changed)
+    // belongs to the refined mesh.
+    let V = verts, T = tris, Cr = carry, A = adj || null, limited = false, cand = null, changed = false, src = null;
+    if (!caps.length) return { verts: V, tris: T, carry: Cr, adj: A, limited, src };
     const info = capsInfo(caps), t2 = target * target, a = info.all;
     for (let level = 0; level < 10; level++) {
-      const nV = V.length / 3, nT = T.length / 3;
-      const ins = new Int8Array(nV); // 0 = not tested, 1 = inside, 2 = outside
+      const nT = T.length / 3;
+      const ins = new Map(); // vertex -> inside the stroke?
       const test = v => {
-        if (ins[v]) return ins[v] === 1;
-        const r = insideCaps(caps, info, V[v * 3], V[v * 3 + 1], V[v * 3 + 2]); ins[v] = r ? 1 : 2; return r;
+        let r = ins.get(v);
+        if (r === undefined) { r = insideCaps(caps, info, V[v * 3], V[v * 3 + 1], V[v * 3 + 2]); ins.set(v, r); }
+        return r;
       };
       const marked = new Uint8Array(nT); let any = 0;
-      for (let t = 0; t < nT; t++) {
+      const n = cand ? cand.length : nT;
+      for (let i = 0; i < n; i++) {
+        const t = cand ? cand[i] : i;
         const ia = T[t * 3], ib = T[t * 3 + 1], ic = T[t * 3 + 2];
         const ax = V[ia * 3], ay = V[ia * 3 + 1], az = V[ia * 3 + 2];
         const bx = V[ib * 3], by = V[ib * 3 + 1], bz = V[ib * 3 + 2], cx = V[ic * 3], cy = V[ic * 3 + 1], cz = V[ic * 3 + 2];
         if (Math.max(ax, bx, cx) < a[0] || Math.min(ax, bx, cx) > a[3] || Math.max(ay, by, cy) < a[1] || Math.min(ay, by, cy) > a[4] || Math.max(az, bz, cz) < a[2] || Math.min(az, bz, cz) > a[5]) continue;
         const e1 = (ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2, e2 = (bx - cx) ** 2 + (by - cy) ** 2 + (bz - cz) ** 2, e3 = (cx - ax) ** 2 + (cy - ay) ** 2 + (cz - az) ** 2;
         if (Math.max(e1, e2, e3) <= t2) continue;
-        const A = test(ia);
-        let cross = A !== test(ib) || A !== test(ic);
+        const A0 = test(ia);
+        let cross = A0 !== test(ib) || A0 !== test(ic);
         if (!cross) // an edge can still dip into a thin stroke: check edge midpoints and the centre
-          cross = insideCaps(caps, info, (ax + bx) / 2, (ay + by) / 2, (az + bz) / 2) !== A || insideCaps(caps, info, (bx + cx) / 2, (by + cy) / 2, (bz + cz) / 2) !== A ||
-            insideCaps(caps, info, (cx + ax) / 2, (cy + ay) / 2, (cz + az) / 2) !== A || insideCaps(caps, info, (ax + bx + cx) / 3, (ay + by + cy) / 3, (az + bz + cz) / 3) !== A;
+          cross = insideCaps(caps, info, (ax + bx) / 2, (ay + by) / 2, (az + bz) / 2) !== A0 || insideCaps(caps, info, (bx + cx) / 2, (by + cy) / 2, (bz + cz) / 2) !== A0 ||
+            insideCaps(caps, info, (cx + ax) / 2, (cy + ay) / 2, (cz + az) / 2) !== A0 || insideCaps(caps, info, (ax + bx + cx) / 3, (ay + by + cy) / 3, (az + bz + cz) / 3) !== A0;
         if (cross) { marked[t] = 1; any++; }
       }
       if (!any) break;
       if (maxTris && nT + any * 6 > maxTris) { limited = true; break; }
-      const res = refineMarked(V, T, marked, Cr);
-      V = res.verts; T = res.tris; Cr = res.carry;
+      const res = refineMarked(V, T, marked, Cr, A);
+      V = res.verts; T = res.tris; Cr = res.carry; A = res.adj; cand = res.fresh; changed = true;
+      if (src) { const s2 = res.src; for (let i = 0; i < s2.length; i++) s2[i] = src[s2[i]]; }
+      src = res.src;
     }
-    return { verts: V, tris: T, carry: Cr, limited };
+    // src: for each triangle of the result, the triangle of the input it came from
+    return { verts: V, tris: T, carry: Cr, adj: changed ? A : (adj || null), limited, src };
+  }
+
+  /**
+   * refineAlongCaps for big models: refines only a patch around the stroke, then writes it back with
+   * every other triangle keeping its index (split triangles keep their slot for one child; the other
+   * children and the new vertices go at the end). Same triangles and edges as refineAlongCaps, in a
+   * different order. Returns the same shape plus src (input triangle of each output triangle), or null
+   * when the patch can't be refined on its own (a split reached its border): then use refineAlongCaps.
+   */
+  function refineAlongCapsLocal(verts, tris, adj, carry, caps, target, maxTris) {
+    if (!caps.length || !adj) return null;
+    const nT = tris.length / 3, nV = verts.length / 3;
+    const info = capsInfo(caps), a = info.all;
+    let maxR = 0; for (let i = 3; i < caps.length; i += 4) maxR = Math.max(maxR, caps[i]);
+    const m = Math.max(2, maxR) ; // margin around the stroke
+    const x0 = a[0] - m, y0 = a[1] - m, z0 = a[2] - m, x1 = a[3] + m, y1 = a[4] + m, z1 = a[5] + m;
+    // the patch: triangles touching the stroke's box (plus margin)
+    const R = [];
+    for (let t = 0; t < nT; t++) {
+      const ia = tris[t * 3] * 3, ib = tris[t * 3 + 1] * 3, ic = tris[t * 3 + 2] * 3;
+      const ax = verts[ia], bx = verts[ib], cx = verts[ic];
+      if ((ax < x0 && bx < x0 && cx < x0) || (ax > x1 && bx > x1 && cx > x1)) continue;
+      const ay = verts[ia + 1], by = verts[ib + 1], cy = verts[ic + 1];
+      if ((ay < y0 && by < y0 && cy < y0) || (ay > y1 && by > y1 && cy > y1)) continue;
+      const az = verts[ia + 2], bz = verts[ib + 2], cz = verts[ic + 2];
+      if ((az < z0 && bz < z0 && cz < z0) || (az > z1 && bz > z1 && cz > z1)) continue;
+      R.push(t);
+    }
+    if (!R.length || R.length > nT / 4) return null;
+    const inR = new Map(); R.forEach((t, i) => inR.set(t, i));
+    const vmap = new Map(), lv = [], gv = [];
+    const lvert = g => { let l = vmap.get(g); if (l === undefined) { l = gv.length; vmap.set(g, l); gv.push(g); lv.push(verts[g * 3], verts[g * 3 + 1], verts[g * 3 + 2]); } return l; };
+    const nR = R.length, lt = new Uint32Array(nR * 3), la = new Int32Array(nR * 3).fill(-1);
+    const border = []; // [local tri, edge, outside tri, its edge]
+    for (let i = 0; i < nR; i++) {
+      const t = R[i];
+      for (let e = 0; e < 3; e++) lt[i * 3 + e] = lvert(tris[t * 3 + e]);
+      for (let e = 0; e < 3; e++) {
+        const n = adj[t * 3 + e]; if (n < 0) continue;
+        const j = inR.get(n);
+        if (j !== undefined) la[i * 3 + e] = j;
+        else { let ne = 0; while (ne < 3 && adj[n * 3 + ne] !== t) ne++; border.push(i, e, n, ne); }
+      }
+    }
+    const nLV = gv.length;
+    const idx = new Int32Array(nR); for (let i = 0; i < nR; i++) idx[i] = i;
+    const res = refineAlongCaps(new Float32Array(lv), lt, [idx], caps, target, maxTris ? maxTris - nT + nR : 0, la);
+    if (res.tris === lt) return { verts, tris, carry, adj, src: null, limited: res.limited }; // nothing to refine
+    // every border edge must still be an edge of one of its triangle's children (no T-junction outside)
+    const rt = res.tris, rsrc = res.src, nRT = rt.length / 3, ra = res.adj;
+    const kids = new Map(); // local parent -> result triangles
+    for (let k = 0; k < nRT; k++) { const p = rsrc[k]; let l = kids.get(p); if (!l) kids.set(p, l = []); l.push(k); }
+    const borderOf = []; // result tri, edge, outside tri, its edge
+    for (let b = 0; b < border.length; b += 4) {
+      const i = border[b], e = border[b + 1], va = lt[i * 3 + e], vb = lt[i * 3 + (e + 1) % 3];
+      let found = -1, fe = -1;
+      for (const k of kids.get(i)) for (let f = 0; f < 3; f++) {
+        const p = rt[k * 3 + f], q = rt[k * 3 + (f + 1) % 3];
+        if (p === va && q === vb) { found = k; fe = f; }
+      }
+      if (found < 0) return null; // a split reached the patch border
+      borderOf.push(found, fe, border[b + 2], border[b + 3]);
+    }
+    // write back: result triangle k -> global slot
+    const newV = res.verts.length / 3 - nLV, NV = nV + newV, NT = nT + (nRT - nR);
+    const V = new Float32Array(NV * 3); V.set(verts); V.set(res.verts.subarray(nLV * 3), nV * 3);
+    const g2 = k => k < nLV ? gv[k] : nV + (k - nLV); // local vertex -> global
+    const slot = new Int32Array(nRT); let next = nT;
+    const used = new Uint8Array(nR);
+    for (let k = 0; k < nRT; k++) { const p = rsrc[k]; if (!used[p]) { used[p] = 1; slot[k] = R[p]; } else slot[k] = next++; }
+    const T = new Uint32Array(NT * 3); T.set(tris);
+    const src = new Int32Array(NT); for (let t = 0; t < nT; t++) src[t] = t;
+    for (let k = 0; k < nRT; k++) { const s = slot[k]; T[s * 3] = g2(rt[k * 3]); T[s * 3 + 1] = g2(rt[k * 3 + 1]); T[s * 3 + 2] = g2(rt[k * 3 + 2]); src[s] = R[rsrc[k]]; }
+    const A = new Int32Array(NT * 3); A.set(adj);
+    for (let k = 0; k < nRT; k++) for (let e = 0; e < 3; e++) { const n = ra[k * 3 + e]; A[slot[k] * 3 + e] = n >= 0 ? slot[n] : -1; }
+    for (let b = 0; b < borderOf.length; b += 4) { const s = slot[borderOf[b]]; A[s * 3 + borderOf[b + 1]] = borderOf[b + 2]; A[borderOf[b + 2] * 3 + borderOf[b + 3]] = s; }
+    const outCarry = (carry || []).map(arr => { const o = new arr.constructor(NT); o.set(arr); for (let t = nT; t < NT; t++) o[t] = arr[src[t]]; return o; });
+    return { verts: V, tris: T, carry: outCarry, adj: A, src, limited: res.limited };
   }
   /**
    * Stable dither threshold in [0,1) for a point: 80% ordered 4×4 Bayer + 20% hash noise.
@@ -2125,7 +2274,7 @@
   }
 
   const api = { encodePaint, decodePaint, parseSTL, parse3MF, parsePalette, colorName, hexToRgb, weld, adjacency, faceData,
-    smartFill, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, subdivide, refineNear, pointTriDist2, build3MF,
+    smartFill, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, refineAlongCapsLocal, subdivide, refineNear, pointTriDist2, build3MF,
     hexToLab, nearestSlot, segmentParts, segmentLines, suggestLineParts, segmentCombined, suggestCombined, partLabels, suggestParts, growSel, shrinkSel, boundaryChains, cleanEdges, addMix, editMix, deleteSlot, mixKey, addPhysical, permuteFilaments, physicalCount, capsInfo, insideCaps, refineAlongCaps, ditherValue, shadeThreshold, FILAMENT_KEYS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.LabCore = api;
