@@ -960,6 +960,44 @@ const lineGroup = new THREE.Group(); scene.add(lineGroup);
 let liveLine = null;
 
 let model = null, colorAttr = null, shadeAttr = null, shadeFor = null;
+// Picking after a brush stroke: rebuilding the search tree (BVH) for a big model takes about a second,
+// so after a stroke the previous geometry keeps its tree for picking ("pickGeo") and pickOf maps each
+// current triangle to the triangle it came from in that geometry. The tree for the current geometry is
+// built once the pencil has rested (scheduleBVH). Nothing moves: refining only splits triangles in place.
+let pickGeo = null, pickMesh = null, pickOf = null, pickFirst = null, pickMulti = null, bvhTimer = 0;
+function buildPickIndex() {
+  const nP = pickGeo.attributes.position.count / 3;
+  const first = new Int32Array(nP).fill(-1), multi = new Map();
+  for (let i = 0; i < pickOf.length; i++) {
+    const q = pickOf[i];
+    if (first[q] === -1) first[q] = i;
+    else { let l = multi.get(q); if (!l) multi.set(q, l = [first[q]]); l.push(i); }
+  }
+  pickFirst = first; pickMulti = multi;
+}
+// Current triangle under a point found on the pick geometry's triangle q.
+function resolvePick(q, pt) {
+  const l = pickMulti.get(q); if (!l) return pickFirst[q];
+  const V = S.mesh.verts, T = S.mesh.tris;
+  let best = l[0], bd = Infinity;
+  for (const t of l) {
+    const d = C.pointTriDist2(pt.x, pt.y, pt.z, V, T[t * 3] * 3, T[t * 3 + 1] * 3, T[t * 3 + 2] * 3);
+    if (d < bd) { bd = d; best = t; }
+  }
+  return best;
+}
+function dropPickGeo() {
+  clearTimeout(bvhTimer);
+  if (pickGeo) { try { pickGeo.disposeBoundsTree(); } catch (_) {} pickGeo.dispose(); }
+  pickGeo = null; pickOf = pickFirst = pickMulti = null;
+}
+function scheduleBVH() { clearTimeout(bvhTimer); bvhTimer = setTimeout(finishBVH, 1200); }
+function finishBVH() {
+  if (!pickGeo || !model) return;
+  if (painting) { scheduleBVH(); return; }
+  model.geometry.computeBoundsTree({ indirect: true });
+  dropPickGeo();
+}
 const cavUniform = { value: 0 };
 // ---- view aids: hollow shading and crease lines (drawn on top; paint colours stay exact) ----
 const creaseMat = new LineMaterial({ color: 0x2a2c30, linewidth: 1.1, worldUnits: false, transparent: true, opacity: 0.55 });
@@ -1037,9 +1075,9 @@ function updateSymPlane() {
 const _v = new THREE.Vector3();
 // Nearest point on the model's surface (with its triangle).
 function surfaceHit(x, y, z) {
-  const r = model.geometry.boundsTree.closestPointToPoint(_v.set(x, y, z), {});
+  const r = (pickGeo || model.geometry).boundsTree.closestPointToPoint(_v.set(x, y, z), {});
   if (!r) return null;
-  const t = r.faceIndex, m = S.mesh;
+  const t = pickGeo ? resolvePick(r.faceIndex, r.point) : r.faceIndex, m = S.mesh;
   return { t, x: r.point.x, y: r.point.y, z: r.point.z, nx: m.normals[t * 3], ny: m.normals[t * 3 + 1], nz: m.normals[t * 3 + 2], d: r.distance };
 }
 function symCenter() { return S.symCtr || S.home.ctr; }
@@ -1078,14 +1116,35 @@ function placePaletteBtn() {
 window.addEventListener('resize', placePaletteBtn);
 try { new ResizeObserver(placePaletteBtn).observe(document.getElementById('palette')); } catch (_) {}
 setTimeout(placePaletteBtn, 0);
-let dMin = Infinity, dMax = -1;
+// Changed triangles since the last frame. Only their parts of the color buffer go to the GPU: one
+// span from lowest to highest index was 15 MB a frame on a 1.7M-triangle model (triangle order is
+// scattered, so a brush dab touches indices all over the buffer).
+let dirtyList = [], dirtyFlag = null, dirtyAll = false;
 (function loop() {
   requestAnimationFrame(loop);
-  if (colorAttr && dMax >= dMin) {
+  if (colorAttr && (dirtyAll || dirtyList.length)) {
     colorAttr.clearUpdateRanges();
-    colorAttr.addUpdateRange(dMin * 9, (dMax - dMin + 1) * 9);
+    const nT = colorAttr.count / 3;
+    if (!dirtyAll && dirtyList.length < nT / 16) {
+      dirtyList.sort((a, b) => a - b);
+      // merge nearby triangles into one range; widen the gap if there would be too many ranges
+      let gap = 32, ranges;
+      for (;;) {
+        ranges = [];
+        let s = dirtyList[0], e = s;
+        for (let i = 1; i < dirtyList.length; i++) {
+          const t = dirtyList[i];
+          if (t - e <= gap) e = t; else { ranges.push(s, e); s = e = t; }
+        }
+        ranges.push(s, e);
+        if (ranges.length <= 4000 || gap > nT) break;
+        gap *= 4;
+      }
+      for (let i = 0; i < ranges.length; i += 2) colorAttr.addUpdateRange(ranges[i] * 9, (ranges[i + 1] - ranges[i] + 1) * 9);
+    }
     colorAttr.needsUpdate = true;
-    dMin = Infinity; dMax = -1; needRender = true;
+    if (dirtyFlag) for (const t of dirtyList) dirtyFlag[t] = 0;
+    dirtyList = []; dirtyAll = false; needRender = true;
   }
   if (controls.update()) needRender = true;
   try { animateAnts(performance.now()); } catch (_) {}
@@ -1114,28 +1173,73 @@ function setLiveLine(pts) {
 
 // ---------------- mesh ----------------
 // Rebuild render + topology for (possibly new) geometry. Keeps camera and undo.
-function rebuild(verts, tris, paint, wall, part) {
+function rebuild(verts, tris, paint, wall, part, adjIn, srcIn) {
   const nT = tris.length / 3;
-  const adj = C.adjacency(tris, verts.length / 3);
-  const fd = C.faceData(verts, tris);
+  const adj = adjIn && adjIn.length === nT * 3 ? adjIn : C.adjacency(tris, verts.length / 3);
+  // after a brush stroke only the split triangles are new: copy the rest from the previous mesh
+  const prevMesh = S.mesh, prevPos = model && model.geometry.attributes.position ? model.geometry.attributes.position.array : null;
+  const incr = !!(srcIn && srcIn.length === nT && prevMesh && prevMesh.normals && prevPos && prevPos.length === prevMesh.nT * 9);
+  let same = null;
+  if (incr) { const cnt = new Uint8Array(prevMesh.nT); for (let i = 0; i < nT; i++) if (cnt[srcIn[i]] < 2) cnt[srcIn[i]]++; same = cnt; }
+  const fd = incr ? { normals: new Float32Array(nT * 3), cent: new Float32Array(nT * 3), area: new Float32Array(nT) } : C.faceData(verts, tris);
+  // patch refinement keeps every old triangle in its slot (src[t] = t): copy whole arrays, then redo the split ones
+  let ident = false;
+  if (incr && nT >= prevMesh.nT) { ident = true; for (let t = 0; t < prevMesh.nT; t++) if (srcIn[t] !== t) { ident = false; break; } }
+  if (incr) {
+    const N0 = prevMesh.normals, C0 = prevMesh.cent, A0 = prevMesh.area, N = fd.normals, Ce = fd.cent, A = fd.area;
+    if (ident) { N.set(N0); Ce.set(C0); A.set(A0); }
+    for (let t = 0; t < nT; t++) {
+      const s0 = srcIn[t];
+      if (same[s0] === 1) {
+        if (ident) continue; N[t * 3] = N0[s0 * 3]; N[t * 3 + 1] = N0[s0 * 3 + 1]; N[t * 3 + 2] = N0[s0 * 3 + 2]; Ce[t * 3] = C0[s0 * 3]; Ce[t * 3 + 1] = C0[s0 * 3 + 1]; Ce[t * 3 + 2] = C0[s0 * 3 + 2]; A[t] = A0[s0]; continue; }
+      const a = tris[t * 3] * 3, b = tris[t * 3 + 1] * 3, c = tris[t * 3 + 2] * 3;
+      const ux = verts[b] - verts[a], uy = verts[b + 1] - verts[a + 1], uz = verts[b + 2] - verts[a + 2];
+      const vx = verts[c] - verts[a], vy = verts[c + 1] - verts[a + 1], vz = verts[c + 2] - verts[a + 2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const l = Math.hypot(nx, ny, nz) || 1;
+      A[t] = l / 2; N[t * 3] = nx / l; N[t * 3 + 1] = ny / l; N[t * 3 + 2] = nz / l;
+      Ce[t * 3] = (verts[a] + verts[b] + verts[c]) / 3; Ce[t * 3 + 1] = (verts[a + 1] + verts[b + 1] + verts[c + 1]) / 3; Ce[t * 3 + 2] = (verts[a + 2] + verts[b + 2] + verts[c + 2]) / 3;
+    }
+  }
   S.mesh = { verts, tris, paint, wall, part: part || null, adj, normals: fd.normals, cent: fd.cent, area: fd.area, nT, mark: new Uint32Array(nT), stamp: 1 };
   partBuckets = null;
   if (S.sel && S.sel.mask.length !== nT) S.sel = null;
-  if (model) { scene.remove(model); model.geometry.disposeBoundsTree(); model.geometry.dispose(); }
+  // after a brush stroke (srcIn: where each new triangle came from), keep picking on the old tree
+  const oldGeo = model ? model.geometry : null;
+  const keepPick = !!(srcIn && srcIn.length === nT && oldGeo && (pickGeo || oldGeo.boundsTree));
+  let newPickOf = null;
+  if (keepPick) {
+    newPickOf = new Int32Array(nT);
+    if (pickOf) for (let i = 0; i < nT; i++) newPickOf[i] = pickOf[srcIn[i]]; else newPickOf.set(srcIn);
+  }
+  if (model) scene.remove(model);
+  if (keepPick && !pickGeo) { pickGeo = oldGeo; pickGeo.deleteAttribute('color'); pickGeo.deleteAttribute('shade'); }
+  else if (oldGeo) { try { oldGeo.disposeBoundsTree(); } catch (_) {} oldGeo.dispose(); }
+  if (!keepPick) dropPickGeo();
   const pos = new Float32Array(nT * 9);
-  for (let t = 0; t < nT; t++) for (let k = 0; k < 3; k++) {
-    const v = tris[t * 3 + k] * 3;
-    pos[t * 9 + k * 3] = verts[v]; pos[t * 9 + k * 3 + 1] = verts[v + 1]; pos[t * 9 + k * 3 + 2] = verts[v + 2];
+  if (ident) pos.set(prevPos);
+  for (let t = 0; t < nT; t++) {
+    if (incr && same[srcIn[t]] === 1) { if (ident) continue; const o = srcIn[t] * 9, d = t * 9; for (let k = 0; k < 9; k++) pos[d + k] = prevPos[o + k]; continue; }
+    for (let k = 0; k < 3; k++) {
+      const v = tris[t * 3 + k] * 3;
+      pos[t * 9 + k * 3] = verts[v]; pos[t * 9 + k * 3 + 1] = verts[v + 1]; pos[t * 9 + k * 3 + 2] = verts[v + 2];
+    }
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   colorAttr = new THREE.BufferAttribute(new Uint8Array(nT * 9), 3, true);
+  dirtyFlag = new Uint8Array(nT); dirtyList = []; dirtyAll = true;
   colorAttr.setUsage(THREE.DynamicDrawUsage);
   g.setAttribute('color', colorAttr);
   shadeAttr = new THREE.BufferAttribute(new Uint8Array(nT * 3).fill(204), 1, true); // 204/255*1.25 = 1.0
   g.setAttribute('shade', shadeAttr); shadeFor = null;
-  g.computeVertexNormals();
-  g.computeBoundsTree({ indirect: true });
+  // no vertex normals: the material is flat shaded (normals come from the triangles in the shader) and
+  // picking gets face normals from the triangle itself; computing them cost ~0.2 s on big models
+  if (keepPick) {
+    pickOf = newPickOf; buildPickIndex();
+    if (!pickMesh) pickMesh = new THREE.Mesh(pickGeo); else pickMesh.geometry = pickGeo;
+    scheduleBVH();
+  } else g.computeBoundsTree({ indirect: true });
   const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .75, metalness: 0, flatShading: true, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
   mat.onBeforeCompile = sh => {
     sh.uniforms.uCav = cavUniform;
@@ -1360,7 +1464,8 @@ function setMesh(verts, tris, paint) {
 function triColor(t, rgb) {
   const a = colorAttr.array, o = t * 9;
   a[o] = a[o + 3] = a[o + 6] = rgb[0]; a[o + 1] = a[o + 4] = a[o + 7] = rgb[1]; a[o + 2] = a[o + 5] = a[o + 8] = rgb[2];
-  if (t < dMin) dMin = t; if (t > dMax) dMax = t;
+  if (dirtyAll) return;
+  if (dirtyFlag && !dirtyFlag[t]) { dirtyFlag[t] = 1; dirtyList.push(t); if (dirtyList.length > dirtyFlag.length / 16) dirtyAll = true; }
 }
 const SEL_RGB = [70, 110, 255];
 // Outside the Select tool a selection works as a mask (Brush, Fill and Image only paint inside it).
@@ -1426,7 +1531,7 @@ function paintColor(t) {
   if (g) { const z = m.cent[t * 3 + 2], u = g.z1 > g.z0 ? Math.min(1, Math.max(0, (z - g.z0) / (g.z1 - g.z0))) : 0.5, r1 = g.a + (g.b - g.a) * u; c = mixRGB(g.B, g.A, r1); }
   return c; // colours always show as painted; parts are drawn as outlines instead
 }
-function recolorAll() { if (!S.mesh) return; updateGradView(); for (let t = 0; t < S.mesh.nT; t++) triColor(t, paintColor(t)); }
+function recolorAll() { if (!S.mesh) return; updateGradView(); dirtyAll = true; for (let t = 0; t < S.mesh.nT; t++) triColor(t, paintColor(t)); }
 
 // Native Bambu gradients blend from one filament to the other over the height of the painted area.
 let gradView = {};
@@ -1776,11 +1881,12 @@ function finishHardBrush(p) {
   const target = Math.min(S.detail, Math.max(0.1, minR / 4));
   const selMask = S.sel ? S.sel.mask : null, selColor = S.sel ? S.sel.color : 0;
   const carry = [m0.paint, m0.wall, b.paint, p.touched].concat(m0.part ? [m0.part] : []).concat(selMask ? [selMask] : []);
-  const res = C.refineAlongCaps(m0.verts, m0.tris, carry, caps, target, MAX_TRIS);
+  // big models: refine only a patch around the stroke (same result, other triangles keep their place)
+  const res = (m0.nT > 200000 && C.refineAlongCapsLocal(m0.verts, m0.tris, m0.adj, carry, caps, target, MAX_TRIS)) || C.refineAlongCaps(m0.verts, m0.tris, carry, caps, target, MAX_TRIS, m0.adj);
   let before = b.paint, touched = p.touched;
   let mask = selMask;
   if (res.verts !== m0.verts) {
-    rebuild(res.verts, res.tris, res.carry[0], res.carry[1], m0.part ? res.carry[4] : null); before = res.carry[2]; touched = res.carry[3];
+    rebuild(res.verts, res.tris, res.carry[0], res.carry[1], m0.part ? res.carry[4] : null, res.adj, res.src); before = res.carry[2]; touched = res.carry[3];
     if (selMask) { mask = res.carry[res.carry.length - 1]; const list = []; for (let t = 0; t < mask.length; t++) if (mask[t]) list.push(t); S.sel = { mask, list, color: selColor }; }
   }
   const m = S.mesh, info = C.capsInfo(caps), slot = p.slot;
@@ -2126,6 +2232,11 @@ function pick(cx, cy) {
   const r = renderer.domElement.getBoundingClientRect();
   ndc.set(((cx - r.left) / r.width) * 2 - 1, -((cy - r.top) / r.height) * 2 + 1);
   ray.setFromCamera(ndc, camera);
+  if (pickGeo) {
+    const hit = ray.intersectObject(pickMesh, false)[0]; if (!hit) return null;
+    const t = resolvePick(hit.faceIndex, hit.point), N = S.mesh.normals;
+    return { t, p: hit.point, n: new THREE.Vector3(N[t * 3], N[t * 3 + 1], N[t * 3 + 2]) };
+  }
   const hit = ray.intersectObject(model, false)[0];
   return hit ? { t: hit.faceIndex, p: hit.point, n: hit.face.normal } : null;
 }
