@@ -2641,15 +2641,19 @@ async function finishStroke(kind) {
   // lasso: the area inside each closed shape
   let inside = [];
   for (const hits of chains) {
-    const wall = new Int32Array(m.nT).fill(-1), segs = [];
+    const wall = new Int32Array(m.nT).fill(-1), segs = [], seeds = [];
     for (let i = 0; i < hits.length - 1; i++) {
       const A = hits[i], B = hits[i + 1], sIdx = segs.length / 6;
       segs.push(A.x, A.y, A.z, B.x, B.y, B.z);
       const path = C.linkPath(m.adj, A.t, B.t, 6000);
-      if (path) for (const t of path) if (wall[t] < 0) wall[t] = sIdx;
+      if (path) for (const t of path) if (wall[t] < 0) { wall[t] = sIdx; seeds.push(t); }
     }
     const R = C.lassoRegion(m.adj, wall, segs, m.normals, m.cent, m.area);
-    if (R) inside = inside.concat(R); else gaps++;
+    if (!R) { gaps++; continue; }
+    // clean edge, like the brush: triangles along the line go by which side their centre is on
+    const msk = new Uint8Array(m.nT); for (const t of R) msk[t] = 1;
+    if (C.lassoEdge(m.adj, m.tris, m.verts, m.normals, m.cent, segs, msk, seeds, S.detail * 1.5)) { for (let t = 0; t < m.nT; t++) if (msk[t]) inside.push(t); }
+    else inside = inside.concat(R);
   }
   setLiveLine(null);
   const nUndo = S.undo.length;

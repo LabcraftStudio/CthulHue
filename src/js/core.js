@@ -1220,6 +1220,63 @@
     return out;
   }
 
+  /**
+   * Clean up a lasso shape's edge the way the brush does: every triangle close to the drawn line goes
+   * inside or outside by which side of the line its centre is on (lassoRegion decides some of them by
+   * the strip of triangles the line was traced through, which leaves small steps along the edge).
+   * The line's triangle strip can detour around the line where triangles are long and thin, which
+   * put small pockets on the wrong side; those are reached too, as the band reaches past the largest
+   * strip triangle. Starts at the line's triangles (seeds) and spreads over triangles within reach.
+   * @param {Uint8Array} inside 1 = inside; changed in place.
+   * @returns {number} How many triangles changed.
+   */
+  function lassoEdge(adj, tris, verts, normals, cent, segs, inside, seeds, maxDist) {
+    const nS = segs.length / 6; if (!nS || !seeds.length) return 0;
+    let big = 0;
+    for (const t of seeds) for (let e = 0; e < 3; e++) {
+      const p = tris[t * 3 + e] * 3, q = tris[t * 3 + (e + 1) % 3] * 3;
+      big = Math.max(big, (verts[p] - verts[q]) ** 2 + (verts[p + 1] - verts[q + 1]) ** 2 + (verts[p + 2] - verts[q + 2]) ** 2);
+    }
+    maxDist = Math.min(Math.max(maxDist, Math.sqrt(big) * 1.5), 10);
+    const cell = Math.max(maxDist * 2, 0.25), gk = (i, j, k) => Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(k, 83492791);
+    const grid = new Map();
+    for (let s = 0; s < nS; s++) {
+      const o = s * 6;
+      const i0 = Math.floor(Math.min(segs[o], segs[o + 3]) / cell), i1 = Math.floor(Math.max(segs[o], segs[o + 3]) / cell);
+      const j0 = Math.floor(Math.min(segs[o + 1], segs[o + 4]) / cell), j1 = Math.floor(Math.max(segs[o + 1], segs[o + 4]) / cell);
+      const k0 = Math.floor(Math.min(segs[o + 2], segs[o + 5]) / cell), k1 = Math.floor(Math.max(segs[o + 2], segs[o + 5]) / cell);
+      if ((i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1) > 512) continue; // a very long segment (a gap): skip it
+      for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) for (let k = k0; k <= k1; k++) { const key = gk(i, j, k); let l = grid.get(key); if (!l) grid.set(key, l = []); if (l[l.length - 1] !== s) l.push(s); }
+    }
+    const md2 = maxDist * maxDist;
+    const nearest = t => { // nearest segment within maxDist, or -1
+      const x = cent[t * 3], y = cent[t * 3 + 1], z = cent[t * 3 + 2];
+      const ci = Math.floor(x / cell), cj = Math.floor(y / cell), ck = Math.floor(z / cell);
+      let best = -1, bd = md2;
+      for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) for (let k = ck - 1; k <= ck + 1; k++) {
+        const l = grid.get(gk(i, j, k)); if (!l) continue;
+        for (const s of l) { const o = s * 6, d = segDist2(x, y, z, segs[o], segs[o + 1], segs[o + 2], segs[o + 3], segs[o + 4], segs[o + 5]); if (d <= bd) { bd = d; best = s; } }
+      }
+      return best;
+    };
+    const seen = new Set(), band = [], side = [];
+    const st = [];
+    for (const t of seeds) if (!seen.has(t)) { seen.add(t); st.push(t); }
+    while (st.length) {
+      const t = st.pop(), s = nearest(t);
+      if (s < 0) continue;
+      band.push(t); side.push(lineSide(t, s, segs, normals, cent));
+      for (let e = 0; e < 3; e++) { const n = adj[t * 3 + e]; if (n >= 0 && !seen.has(n)) { seen.add(n); st.push(n); } }
+    }
+    // which side is inside: the side most of the band's inside triangles are on
+    let v = 0; for (let i = 0; i < band.length; i++) v += inside[band[i]] ? side[i] : -side[i];
+    if (!v) return 0;
+    const inSign = v > 0 ? 1 : -1;
+    let changed = 0;
+    for (let i = 0; i < band.length; i++) { const want = side[i] === inSign ? 1 : 0; if (inside[band[i]] !== want) { inside[band[i]] = want; changed++; } }
+    return changed;
+  }
+
   // ---------- brush strokes as shapes ----------
   // caps: flat list of capsules [x0,y0,z0,r0, x1,y1,z1,r1, ...] (a stroke is a chain of these).
   function capsInfo(caps) {
@@ -2359,7 +2416,7 @@
   }
 
   const api = { encodePaint, decodePaint, parseSTL, parse3MF, parsePalette, colorName, hexToRgb, weld, adjacency, faceData,
-    smartFill, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, refineAlongCapsLocal, refineNearLocal, subdivide, refineNear, pointTriDist2, build3MF,
+    smartFill, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, lassoEdge, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, refineAlongCapsLocal, refineNearLocal, subdivide, refineNear, pointTriDist2, build3MF,
     hexToLab, nearestSlot, segmentParts, segmentLines, suggestLineParts, segmentCombined, suggestCombined, partLabels, suggestParts, growSel, shrinkSel, boundaryChains, cleanEdges, addMix, editMix, deleteSlot, mixKey, addPhysical, permuteFilaments, physicalCount, capsInfo, insideCaps, refineAlongCaps, ditherValue, shadeThreshold, FILAMENT_KEYS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.LabCore = api;
