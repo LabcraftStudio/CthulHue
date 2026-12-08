@@ -66,7 +66,7 @@ Good to know:
 ## Select
 
 - **Tap a color area** to select it.
-- **Draw around an area** to select a shape. **Streamline** smooths out hand wobble; **Line detail** sets how crisp the shape's edge is.
+- **Draw around an area** to select a shape. **Streamline** smooths out hand wobble; **Line detail** sets how finely the edge is cut: 0.1 mm (the default) is as clean as the smallest brush; larger values make fewer, bigger triangles.
 - **Shapes**: **New** starts over with each stroke, **+ Add** adds to the selection, and **− Subtract** cuts away from it.
 
 The selection gets a blue outline, and a bar appears at the bottom of the screen:

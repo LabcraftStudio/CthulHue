@@ -3180,7 +3180,7 @@ window.SNORCA_TEMPLATE={"[Content_Types].xml": "<?xml version=\"1.0\" encoding=\
   <div class="row" data-for="brush"><label>Streamline <b id="bStreamVal">25%</b></label><input type="range" id="bStream" min="0" max="100" step="5" value="25"></div>
   <div class="toggle" data-for="brush"><span>Pencil pressure</span><button class="switch on" id="tPressure" aria-label="Pencil pressure"></button></div>
   <div class="row" data-for="select"><label>Streamline <b id="streamVal">60%</b></label><input type="range" id="stream" min="0" max="100" step="5" value="60"></div>
-  <div class="row" data-for="select"><label>Line detail <b id="detailVal">0.35 mm</b></label><input type="range" id="detail" min="0.2" max="2" step="0.05" value="0.35"></div>
+  <div class="row" data-for="select"><label>Line detail <b id="detailVal">0.1 mm</b></label><input type="range" id="detail" min="0.1" max="2" step="0.05" value="0.1"></div>
   <div class="row" data-for="fill"><label>Fill</label><div class="seg2" id="fillModeSeg" style="width:100%"><button data-f="solid" style="flex:1">Solid</button><button data-f="gradient" style="flex:1">Gradient</button></div></div>
   <div class="toggle" data-for="fill" id="rowSmoothGrad"><span>Smooth up/down (Bambu gradient)</span><button class="switch" id="tSmoothGrad" aria-label="Smooth up/down gradient"></button></div>
   <div class="row" data-for="brush fill" id="rowSteps"><label>Shade steps <b id="stepsVal">4</b></label><input type="range" id="shSteps" min="2" max="6" step="1" value="6"></div>
@@ -3428,7 +3428,7 @@ const S = {
   segs: [],   // outline segments, flat [ax,ay,az,bx,by,bz,...]; walls point into this (append-only)
   lines: [],  // outline polylines for display: Float32Array of xyz (already lifted off the surface)
   edges: load('labcraft.edges', false), fillShade: load('labcraft.fillShade', false), imgColors: load('labcraft.imgColors', 'mix'), imgMixes: load('labcraft.imgMixes', 8), imgDetail: load('labcraft.imgDetail', 0.5), imgOpacity: load('labcraft.imgOpacity', 55), brushMode: load('labcraft.brushMode', 'hard'), flow: load('labcraft.flow', 25), shSteps: load('labcraft.shSteps', 6), fillMode: load('labcraft.fillMode', 'solid'), smoothGrad: load('labcraft.smoothGrad', false), printer: load('labcraft.printer', 'bambu'), sym: 'off', symCtr: null, symSetting: false, symTaps: [], selMode: 'new', free: load('labcraft.free', false), creases: load('labcraft.creases', false), cavity: load('labcraft.cavity', false),
-  slot: 1, tool: 'brush', size: 3, angle: 30, detail: 0.35, stream: load('labcraft.stream', 60), brushStream: load('labcraft.brushStream', 25), pressure: true, finger: false,
+  slot: 1, tool: 'brush', size: 3, angle: 30, detail: 0.35, lineDetail: 0.1, stream: load('labcraft.stream', 60), brushStream: load('labcraft.brushStream', 25), pressure: true, finger: false,
   parts: null, partsMethod: 'lines', showParts: true, sel: null, step: 1, smooth: 2,
   undo: [], redo: [], name: 'Painted model', checking: false,
 };
@@ -5941,7 +5941,7 @@ function addSample(cx, cy) {
   const hit = pick(cx, cy);
   if (!hit) return;
   const last = samples[samples.length - 1];
-  if (last && Math.hypot(last.x - hit.p.x, last.y - hit.p.y, last.z - hit.p.z) < S.detail * 0.25) return;
+  if (last && Math.hypot(last.x - hit.p.x, last.y - hit.p.y, last.z - hit.p.z) < S.lineDetail * 0.25) return;
   samples.push({ sx: cx, sy: cy, x: hit.p.x, y: hit.p.y, z: hit.p.z, nx: hit.n.x, ny: hit.n.y, nz: hit.n.z });
 }
 async function finishOutline() { return finishStroke('outline'); }
@@ -5953,7 +5953,7 @@ async function finishStroke(kind) {
   if (strokeScreen && strokeScreen.length > 2 && pts && pts.length > 2) {
     const a0 = pts[0], z0 = pts[pts.length - 1];
     const sA = strokeScreen[0], sZ = strokeScreen[strokeScreen.length - 1];
-    if (!closed) closed = pts.length > 4 && (Math.hypot(a0.x - z0.x, a0.y - z0.y, a0.z - z0.z) < Math.max(S.detail * 6, S.diag * 0.03) || Math.hypot(sA[0] - sZ[0], sA[1] - sZ[1]) < 40);
+    if (!closed) closed = pts.length > 4 && (Math.hypot(a0.x - z0.x, a0.y - z0.y, a0.z - z0.z) < Math.max(S.lineDetail * 6, S.diag * 0.03) || Math.hypot(sA[0] - sZ[0], sA[1] - sZ[1]) < 40);
     const sm = smoothStroke(strokeScreen, closed);
     const again = [];
     for (const [x, y] of sm) { const h = pick(x, y); if (h) again.push({ x: h.p.x, y: h.p.y, z: h.p.z }); }
@@ -5969,7 +5969,7 @@ async function finishStroke(kind) {
   for (const poly of polys) {
     let lp = null;
     for (const p of poly.concat(closed ? [poly[0]] : [])) {
-      if (lp) { const d = Math.hypot(p[0] - lp[0], p[1] - lp[1], p[2] - lp[2]), n = Math.ceil(d / (S.detail * 0.5)); for (let k = 1; k < n; k++) flat.push(lp[0] + (p[0] - lp[0]) * k / n, lp[1] + (p[1] - lp[1]) * k / n, lp[2] + (p[2] - lp[2]) * k / n); }
+      if (lp) { const d = Math.hypot(p[0] - lp[0], p[1] - lp[1], p[2] - lp[2]), n = Math.ceil(d / (S.lineDetail * 0.5)); for (let k = 1; k < n; k++) flat.push(lp[0] + (p[0] - lp[0]) * k / n, lp[1] + (p[1] - lp[1]) * k / n, lp[2] + (p[2] - lp[2]) * k / n); }
       flat.push(p[0], p[1], p[2]); lp = p;
     }
   }
@@ -5979,7 +5979,7 @@ async function finishStroke(kind) {
   const carry = [m0.paint, m0.wall].concat(m0.part ? [m0.part] : []).concat(oldSel ? [oldSel.mask] : []);
   // big models: refine only a patch around the line (same result, other triangles keep their place),
   // then update the mesh incrementally and keep picking on the old tree until painting pauses
-  const res = (m0.nT > 200000 && C.refineNearLocal(m0.verts, m0.tris, m0.adj, carry, flat, S.detail, MAX_TRIS)) || C.refineNear(m0.verts, m0.tris, carry, flat, S.detail, MAX_TRIS, m0.adj);
+  const res = (m0.nT > 200000 && C.refineNearLocal(m0.verts, m0.tris, m0.adj, carry, flat, S.lineDetail, MAX_TRIS)) || C.refineNear(m0.verts, m0.tris, carry, flat, S.lineDetail, MAX_TRIS, m0.adj);
   if (res.verts !== m0.verts) rebuild(res.verts, res.tris, res.carry[0], res.carry[1], m0.part ? res.carry[2] : null, res.adj, res.src);
   const prevMask = oldSel ? res.carry[res.carry.length - 1] : null;
   const m = S.mesh;
@@ -6031,7 +6031,7 @@ async function finishStroke(kind) {
     if (!R) { gaps++; continue; }
     // clean edge, like the brush: triangles along the line go by which side their centre is on
     const msk = new Uint8Array(m.nT); for (const t of R) msk[t] = 1;
-    if (C.lassoEdge(m.adj, m.tris, m.verts, m.normals, m.cent, segs, msk, seeds, S.detail * 1.5)) { for (let t = 0; t < m.nT; t++) if (msk[t]) inside.push(t); }
+    if (C.lassoEdge(m.adj, m.tris, m.verts, m.normals, m.cent, segs, msk, seeds, S.lineDetail * 1.5)) { for (let t = 0; t < m.nT; t++) if (msk[t]) inside.push(t); }
     else inside = inside.concat(R);
   }
   setLiveLine(null);
@@ -6241,7 +6241,8 @@ function selectTool(tool) {
 document.querySelectorAll('#toolSeg button').forEach(b => b.onclick = () => selectTool(b.dataset.tool));
 $('size').oninput = e => { S.size = +e.target.value; $('sizeVal').textContent = S.size + ' mm'; };
 $('angle').oninput = e => { S.angle = +e.target.value; $('angleVal').textContent = S.angle + '°'; clearPreview(); };
-$('detail').oninput = e => { S.detail = +e.target.value; $('detailVal').textContent = S.detail + ' mm'; };
+// Line detail (Select): how fine the mesh is cut along a drawn shape's edge. 0.1 mm matches the smallest brush.
+$('detail').oninput = e => { S.lineDetail = +e.target.value; $('detailVal').textContent = S.lineDetail + ' mm'; };
 $('stream').oninput = e => { S.stream = +e.target.value; $('streamVal').textContent = S.stream + '%'; store('labcraft.stream', S.stream); };
 $('stream').value = S.stream; $('streamVal').textContent = S.stream + '%';
 $('bStream').oninput = e => { S.brushStream = +e.target.value; $('bStreamVal').textContent = S.brushStream + '%'; store('labcraft.brushStream', S.brushStream); };
