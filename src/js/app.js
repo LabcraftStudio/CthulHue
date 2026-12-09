@@ -49,7 +49,7 @@ const S = {
   segs: [],   // outline segments, flat [ax,ay,az,bx,by,bz,...]; walls point into this (append-only)
   lines: [],  // outline polylines for display: Float32Array of xyz (already lifted off the surface)
   edges: load('labcraft.edges', false), fillShade: load('labcraft.fillShade', false), imgColors: load('labcraft.imgColors', 'mix'), imgMixes: load('labcraft.imgMixes', 8), imgDetail: load('labcraft.imgDetail', 0.5), imgOpacity: load('labcraft.imgOpacity', 55), brushMode: load('labcraft.brushMode', 'hard'), flow: load('labcraft.flow', 25), shSteps: load('labcraft.shSteps', 6), fillMode: load('labcraft.fillMode', 'solid'), smoothGrad: load('labcraft.smoothGrad', false), printer: load('labcraft.printer', 'bambu'), sym: 'off', symCtr: null, symSetting: false, symTaps: [], selMode: 'new', free: load('labcraft.free', false), creases: load('labcraft.creases', false), cavity: load('labcraft.cavity', false),
-  slot: 1, tool: 'brush', size: 3, angle: 30, detail: 0.35, stream: load('labcraft.stream', 60), pressure: true, finger: false,
+  slot: 1, tool: 'brush', size: 3, angle: 30, detail: 0.35, lineDetail: 0.1, stream: load('labcraft.stream', 60), brushStream: load('labcraft.brushStream', 25), pressure: true, finger: false,
   parts: null, partsMethod: 'lines', showParts: true, sel: null, step: 1, smooth: 2,
   undo: [], redo: [], name: 'Painted model', checking: false,
 };
@@ -2421,6 +2421,28 @@ function brushDab(t, p, radius, chain) {
     painting.chains[chain].push(d);
   }
 }
+// Brush streamline: the paint follows the Pencil on a "rope" (screen pixels, longer with a higher
+// setting), so small wobbles in the hand don't reach the model and curves come out smoother.
+const brushRope = () => S.brushStream * 0.3; // 0..30 px
+// Where the rope's end moves to when the tip is at (x, y); null if it doesn't move enough to matter.
+function brushRopeStep(p, x, y) {
+  const [sx, sy] = p.sp, dx = x - sx, dy = y - sy, d = Math.hypot(dx, dy), R = brushRope();
+  if (d <= R) return null;
+  const k = (d - R) / d;
+  return k * d < 0.5 ? null : [sx + dx * k, sy + dy * k];
+}
+// When the Pencil lifts, paint the rest of the way to the tip, so the stroke ends where it was lifted.
+function brushCatchUp(p) {
+  const [sx, sy] = p.sp, [x, y] = p.last, d = Math.hypot(x - sx, y - sy);
+  if (d < 0.5) return;
+  const steps = Math.max(1, Math.ceil(d / 6));
+  for (let i = 1; i <= steps; i++) {
+    const hit = pick(sx + (x - sx) * i / steps, sy + (y - sy) * i / steps);
+    if (hit) brushAt(hit, p.r);
+    else if (p.chains) { p.chains[0].push(null); p.chains[1].push(null); }
+  }
+  p.sp = [x, y];
+}
 function brushAt(hit, radius) {
   brushDab(hit.t, [hit.p.x, hit.p.y, hit.p.z], radius, 0);
   if (S.sym !== 'off' && S.home) {
@@ -2442,7 +2464,8 @@ function showRegion(list) {
   const lighten = c => [c[0] + (255 - c[0]) * .55, c[1] + (255 - c[1]) * .55, c[2] + (255 - c[2]) * .55];
   const memo = {};
   for (const t of list) { const s = S.mesh.paint[t]; triColor(t, memo[s] || (memo[s] = lighten(paintColor(t)))); }
-  preview = { tris: list, set: new Set(list) };
+  const has = new Uint8Array(S.mesh.nT); for (const t of list) has[t] = 1; // a Set of millions of triangles took ~0.2 s
+  preview = { tris: list, has };
 }
 function placeRing(hit, radius) {
   ring.visible = true;
@@ -2467,7 +2490,7 @@ function hover(cx, cy) {
     else if (S.tool === 'outline') { clearPreview(); placeRing(hit, Math.max(S.detail, S.diag / 150)); }
     else if (S.tool === 'select' && S.sel) { hideRing(); clearPreview(); }
     else if (S.tool === 'parts' && !(S.parts && S.mesh.part)) { hideRing(); }
-    else { hideRing(); if (!preview || !preview.set.has(hit.t)) showRegion(region(hit.t)); }
+    else { hideRing(); if (!preview || !preview.has[hit.t]) showRegion(region(hit.t)); }
   });
 }
 
@@ -2539,7 +2562,7 @@ function addSample(cx, cy) {
   const hit = pick(cx, cy);
   if (!hit) return;
   const last = samples[samples.length - 1];
-  if (last && Math.hypot(last.x - hit.p.x, last.y - hit.p.y, last.z - hit.p.z) < S.detail * 0.25) return;
+  if (last && Math.hypot(last.x - hit.p.x, last.y - hit.p.y, last.z - hit.p.z) < S.lineDetail * 0.25) return;
   samples.push({ sx: cx, sy: cy, x: hit.p.x, y: hit.p.y, z: hit.p.z, nx: hit.n.x, ny: hit.n.y, nz: hit.n.z });
 }
 async function finishOutline() { return finishStroke('outline'); }
@@ -2551,7 +2574,7 @@ async function finishStroke(kind) {
   if (strokeScreen && strokeScreen.length > 2 && pts && pts.length > 2) {
     const a0 = pts[0], z0 = pts[pts.length - 1];
     const sA = strokeScreen[0], sZ = strokeScreen[strokeScreen.length - 1];
-    if (!closed) closed = pts.length > 4 && (Math.hypot(a0.x - z0.x, a0.y - z0.y, a0.z - z0.z) < Math.max(S.detail * 6, S.diag * 0.03) || Math.hypot(sA[0] - sZ[0], sA[1] - sZ[1]) < 40);
+    if (!closed) closed = pts.length > 4 && (Math.hypot(a0.x - z0.x, a0.y - z0.y, a0.z - z0.z) < Math.max(S.lineDetail * 6, S.diag * 0.03) || Math.hypot(sA[0] - sZ[0], sA[1] - sZ[1]) < 40);
     const sm = smoothStroke(strokeScreen, closed);
     const again = [];
     for (const [x, y] of sm) { const h = pick(x, y); if (h) again.push({ x: h.p.x, y: h.p.y, z: h.p.z }); }
@@ -2567,7 +2590,7 @@ async function finishStroke(kind) {
   for (const poly of polys) {
     let lp = null;
     for (const p of poly.concat(closed ? [poly[0]] : [])) {
-      if (lp) { const d = Math.hypot(p[0] - lp[0], p[1] - lp[1], p[2] - lp[2]), n = Math.ceil(d / (S.detail * 0.5)); for (let k = 1; k < n; k++) flat.push(lp[0] + (p[0] - lp[0]) * k / n, lp[1] + (p[1] - lp[1]) * k / n, lp[2] + (p[2] - lp[2]) * k / n); }
+      if (lp) { const d = Math.hypot(p[0] - lp[0], p[1] - lp[1], p[2] - lp[2]), n = Math.ceil(d / (S.lineDetail * 0.5)); for (let k = 1; k < n; k++) flat.push(lp[0] + (p[0] - lp[0]) * k / n, lp[1] + (p[1] - lp[1]) * k / n, lp[2] + (p[2] - lp[2]) * k / n); }
       flat.push(p[0], p[1], p[2]); lp = p;
     }
   }
@@ -2575,8 +2598,10 @@ async function finishStroke(kind) {
   await new Promise(r => setTimeout(r, 20));
   const m0 = S.mesh, oldSel = S.sel;
   const carry = [m0.paint, m0.wall].concat(m0.part ? [m0.part] : []).concat(oldSel ? [oldSel.mask] : []);
-  const res = C.refineNear(m0.verts, m0.tris, carry, flat, S.detail, MAX_TRIS);
-  if (res.verts !== m0.verts) rebuild(res.verts, res.tris, res.carry[0], res.carry[1], m0.part ? res.carry[2] : null);
+  // big models: refine only a patch around the line (same result, other triangles keep their place),
+  // then update the mesh incrementally and keep picking on the old tree until painting pauses
+  const res = (m0.nT > 200000 && C.refineNearLocal(m0.verts, m0.tris, m0.adj, carry, flat, S.lineDetail, MAX_TRIS)) || C.refineNear(m0.verts, m0.tris, carry, flat, S.lineDetail, MAX_TRIS, m0.adj);
+  if (res.verts !== m0.verts) rebuild(res.verts, res.tris, res.carry[0], res.carry[1], m0.part ? res.carry[2] : null, res.adj, res.src);
   const prevMask = oldSel ? res.carry[res.carry.length - 1] : null;
   const m = S.mesh;
   // 2. find each line's triangles on the refined mesh and chain them edge to edge
@@ -2616,15 +2641,19 @@ async function finishStroke(kind) {
   // lasso: the area inside each closed shape
   let inside = [];
   for (const hits of chains) {
-    const wall = new Int32Array(m.nT).fill(-1), segs = [];
+    const wall = new Int32Array(m.nT).fill(-1), segs = [], seeds = [];
     for (let i = 0; i < hits.length - 1; i++) {
       const A = hits[i], B = hits[i + 1], sIdx = segs.length / 6;
       segs.push(A.x, A.y, A.z, B.x, B.y, B.z);
       const path = C.linkPath(m.adj, A.t, B.t, 6000);
-      if (path) for (const t of path) if (wall[t] < 0) wall[t] = sIdx;
+      if (path) for (const t of path) if (wall[t] < 0) { wall[t] = sIdx; seeds.push(t); }
     }
     const R = C.lassoRegion(m.adj, wall, segs, m.normals, m.cent, m.area);
-    if (R) inside = inside.concat(R); else gaps++;
+    if (!R) { gaps++; continue; }
+    // clean edge, like the brush: triangles along the line go by which side their centre is on
+    const msk = new Uint8Array(m.nT); for (const t of R) msk[t] = 1;
+    if (C.lassoEdge(m.adj, m.tris, m.verts, m.normals, m.cent, segs, msk, seeds, S.lineDetail * 1.5)) { for (let t = 0; t < m.nT; t++) if (msk[t]) inside.push(t); }
+    else inside = inside.concat(R);
   }
   setLiveLine(null);
   const nUndo = S.undo.length;
@@ -2661,6 +2690,7 @@ view.addEventListener('pointerdown', e => {
   if (S.tool === 'brush' || S.tool === 'outline') {
     painting = { id: e.pointerId, last: [e.clientX, e.clientY], touch: e.pointerType === 'touch' };
     if (S.tool === 'brush') {
+      if (S.brushStream > 0) { painting.sp = [e.clientX, e.clientY]; painting.r = radiusFor(e); }
       if (S.brushMode === 'soft') painting.soft = { amt: new Map(), state: new Map(), byPair: new Map() };
       else { painting.chains = [[], []]; painting.slot = S.slot; liveBegin(painting); }
     }
@@ -2697,8 +2727,13 @@ view.addEventListener('pointermove', e => {
     }
     const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
     for (const ev of (evs.length ? evs : [e])) {
-      const [lx, ly] = painting.last;
-      const dx = ev.clientX - lx, dy = ev.clientY - ly;
+      let [lx, ly] = painting.last, dx = ev.clientX - lx, dy = ev.clientY - ly;
+      if (painting.sp) { // brush streamline: paint where the rope's end goes, not right under the tip
+        const to = brushRopeStep(painting, ev.clientX, ev.clientY);
+        painting.last = [ev.clientX, ev.clientY]; painting.r = radiusFor(ev);
+        if (!to) continue;
+        [lx, ly] = painting.sp; dx = to[0] - lx; dy = to[1] - ly; painting.sp = to;
+      }
       if (painting.lasso && !painting.moved) {
         if (Math.hypot(ev.clientX - painting.sx, ev.clientY - painting.sy) < 8) continue;
         painting.moved = true; hideRing(); clearPreview(); startStreamline(painting.sx, painting.sy);
@@ -2711,7 +2746,7 @@ view.addEventListener('pointermove', e => {
         if (hit) { const r = radiusFor(ev); brushAt(hit, r); if (i === steps) placeRing(hit, r); }
         else if (painting.chains) { painting.chains[0].push(null); painting.chains[1].push(null); }
       }
-      painting.last = [ev.clientX, ev.clientY];
+      if (!painting.sp) painting.last = [ev.clientX, ev.clientY];
     }
     if ((S.tool === 'outline' || painting.lasso) && samples) setLiveLine(liveFromSamples());
     return;
@@ -2720,6 +2755,7 @@ view.addEventListener('pointermove', e => {
 }, true);
 function stopPaint(e) {
   if (!painting || e.pointerId !== painting.id) return;
+  if (painting.sp && e.type === 'pointerup') brushCatchUp(painting);
   const lastXY = painting.last, was = painting;
   painting = null;
   if (was.lasso) {
@@ -2787,7 +2823,7 @@ for (const id of ['tools', 'palette']) {
 
 // ---------------- tools UI ----------------
 const HINTS = {
-  brush: 'Pencil paints, fingers turn and zoom. With a mouse: left paints, right drag turns, shift + right drag pans.',
+  brush: 'Pencil paints, fingers turn and zoom. Streamline smooths out hand wobble (higher = smoother; the paint trails the tip a little and catches up when you lift). With a mouse: left paints, right drag turns, shift + right drag pans.',
   outline: 'Draw a line on the model; Fill stops at it. End near where you started to close the shape. Streamline smooths out hand wobble (higher = smoother, slightly less exact). Smaller line detail = crisper color edge.',
   fill: 'Tap a color to fill it. Fill only spreads over the color you tap, so other colors stay as they are. Turn on "Shading counts as one color" to fill a color together with its shading. It also stops at sharp edges when that switch is on. Hover with Pencil or mouse to preview first.',
   image: 'Choose an image, then drag it to move it; pinch, twist or drag the blue handle to resize and turn it. Touch outside the image (or Lock it) to turn the model. Apply projects it onto the surfaces facing you; see-through parts of a PNG keep the paint underneath, and a selection limits where it goes.',
@@ -2826,9 +2862,12 @@ function selectTool(tool) {
 document.querySelectorAll('#toolSeg button').forEach(b => b.onclick = () => selectTool(b.dataset.tool));
 $('size').oninput = e => { S.size = +e.target.value; $('sizeVal').textContent = S.size + ' mm'; };
 $('angle').oninput = e => { S.angle = +e.target.value; $('angleVal').textContent = S.angle + '°'; clearPreview(); };
-$('detail').oninput = e => { S.detail = +e.target.value; $('detailVal').textContent = S.detail + ' mm'; };
+// Line detail (Select): how fine the mesh is cut along a drawn shape's edge. 0.1 mm matches the smallest brush.
+$('detail').oninput = e => { S.lineDetail = +e.target.value; $('detailVal').textContent = S.lineDetail + ' mm'; };
 $('stream').oninput = e => { S.stream = +e.target.value; $('streamVal').textContent = S.stream + '%'; store('labcraft.stream', S.stream); };
 $('stream').value = S.stream; $('streamVal').textContent = S.stream + '%';
+$('bStream').oninput = e => { S.brushStream = +e.target.value; $('bStreamVal').textContent = S.brushStream + '%'; store('labcraft.brushStream', S.brushStream); };
+$('bStream').value = S.brushStream; $('bStreamVal').textContent = S.brushStream + '%';
 $('tEdges').classList.toggle('on', S.edges);
 $('tEdges').onclick = e => { S.edges = !S.edges; store('labcraft.edges', S.edges); e.currentTarget.classList.toggle('on', S.edges); refreshRows(); clearPreview(); };
 const segPick = (id, attr, key, after) => {
@@ -3023,9 +3062,7 @@ function updatePartLines() {
 function setSel(list, color) {
   const m = S.mesh, mask = new Uint8Array(m.nT);
   for (const t of list) mask[t] = 1;
-  const old = S.sel; S.sel = { mask, list, color };
-  if (old) for (const t of old.list) if (!mask[t] && t < m.nT) triColor(t, paintColor(t));
-  for (const t of list) triColor(t, paintColor(t));
+  S.sel = { mask, list, color }; // shown as an outline only (no tint), so no triangle needs recoloring
   openSel(); try { updateSelOutline(); } catch (_) {}
 }
 function selectAt(t) {
@@ -3067,11 +3104,11 @@ function openSel() {
   $('selbar').classList.add('open');
 }
 function closeSel() { $('selbar').classList.remove('open'); }
-function endSel() { const s = S.sel; S.sel = null; closeSel(); try { updateSelOutline(); } catch (_) {} if (s && S.mesh) for (const t of s.list) if (t < S.mesh.nT) triColor(t, paintColor(t)); }
+function endSel() { S.sel = null; closeSel(); try { updateSelOutline(); } catch (_) {} }
 $('sDone').onclick = () => { const prev = selState(); endSel(); selStep(prev); };
 $('sPaint').onclick = () => {
   const s = S.sel; if (!s) return;
-  beginStroke(); applyTris(s.list); s.color = S.slot; for (const t of s.list) triColor(t, paintColor(t)); endStroke(); openSel();
+  beginStroke(); applyTris(s.list); s.color = S.slot; endStroke(); openSel(); // applyTris recolors what changed
 };
 $('sGrow').onclick = () => {
   const s = S.sel, m = S.mesh; if (!s) return;

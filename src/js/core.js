@@ -824,9 +824,11 @@
   }
 
   // Refine only where a drawn line passes, until triangles there are no longer than `target` mm.
-  // pts: flat [x,y,z,...] along the line. Returns {verts, tris, carry, limited}.
-  function refineNear(verts, tris, carry, pts, target, maxTris) {
-    let V = verts, T = tris, Cr = carry;
+  // pts: flat [x,y,z,...] along the line. Pass the mesh's adjacency (adj) to save rebuilding it.
+  // Returns {verts, tris, carry, adj, src, limited}; src = input triangle of each output triangle
+  // (null if nothing changed), adj = adjacency of the result.
+  function refineNear(verts, tris, carry, pts, target, maxTris, adj) {
+    let V = verts, T = tris, Cr = carry, A = adj || null, src = null, cand = null;
     let limited = false;
     const nP = pts.length / 3;
     let bx0 = 1e9, by0 = 1e9, bz0 = 1e9, bx1 = -1e9, by1 = -1e9, bz1 = -1e9;
@@ -836,11 +838,34 @@
       bz0 = Math.min(bz0, pts[i * 3 + 2]); bz1 = Math.max(bz1, pts[i * 3 + 2]);
     }
     const r = target, r2 = r * r, t2 = target * target * 1.0001;
+    // a grid of the line's points, so a triangle is only tested against the points near it
+    const cell = Math.max(r * 4, 0.5), gk = (i, j, k) => Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(k, 83492791);
+    const grid = new Map();
+    for (let i = 0; i < nP; i++) {
+      const key = gk(Math.floor(pts[i * 3] / cell), Math.floor(pts[i * 3 + 1] / cell), Math.floor(pts[i * 3 + 2] / cell));
+      let l = grid.get(key); if (!l) grid.set(key, l = []); l.push(i);
+    }
+    const near = (ia, ib, ic, tx0, ty0, tz0, tx1, ty1, tz1) => {
+      const i0 = Math.floor(tx0 / cell), i1 = Math.floor(tx1 / cell), j0 = Math.floor(ty0 / cell), j1 = Math.floor(ty1 / cell), k0 = Math.floor(tz0 / cell), k1 = Math.floor(tz1 / cell);
+      const test = i => {
+        const x = pts[i * 3], y = pts[i * 3 + 1], z = pts[i * 3 + 2];
+        return !(x < tx0 || x > tx1 || y < ty0 || y > ty1 || z < tz0 || z > tz1) && pointTriDist2(x, y, z, V, ia, ib, ic) <= r2;
+      };
+      if ((i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1) > nP) { for (let i = 0; i < nP; i++) if (test(i)) return true; return false; } // a big triangle: test every point
+      for (let ii = i0; ii <= i1; ii++) for (let jj = j0; jj <= j1; jj++) for (let kk = k0; kk <= k1; kk++) {
+        const l = grid.get(gk(ii, jj, kk)); if (!l) continue;
+        for (const i of l) if (test(i)) return true;
+      }
+      return false;
+    };
     for (let level = 0; level < 14; level++) {
       const nT = T.length / 3;
       const marked = new Uint8Array(nT);
       let any = 0;
-      for (let t = 0; t < nT; t++) {
+      // after the first pass only the triangles that came from a split can change
+      const n = cand ? cand.length : nT;
+      for (let c = 0; c < n; c++) {
+        const t = cand ? cand[c] : c;
         const ia = T[t * 3] * 3, ib = T[t * 3 + 1] * 3, ic = T[t * 3 + 2] * 3;
         const tx0 = Math.min(V[ia], V[ib], V[ic]) - r, tx1 = Math.max(V[ia], V[ib], V[ic]) + r;
         if (tx1 < bx0 || tx0 > bx1) continue;
@@ -852,18 +877,16 @@
         const e2 = (V[ib] - V[ic]) ** 2 + (V[ib + 1] - V[ic + 1]) ** 2 + (V[ib + 2] - V[ic + 2]) ** 2;
         const e3 = (V[ic] - V[ia]) ** 2 + (V[ic + 1] - V[ia + 1]) ** 2 + (V[ic + 2] - V[ia + 2]) ** 2;
         if (Math.max(e1, e2, e3) <= t2) continue;
-        for (let i = 0; i < nP; i++) {
-          const x = pts[i * 3], y = pts[i * 3 + 1], z = pts[i * 3 + 2];
-          if (x < tx0 || x > tx1 || y < ty0 || y > ty1 || z < tz0 || z > tz1) continue;
-          if (pointTriDist2(x, y, z, V, ia, ib, ic) <= r2) { marked[t] = 1; any++; break; }
-        }
+        if (near(ia, ib, ic, tx0, ty0, tz0, tx1, ty1, tz1)) { marked[t] = 1; any++; }
       }
       if (!any) break;
       if (maxTris && nT + any * 6 > maxTris) { limited = true; break; }
-      const res = refineMarked(V, T, marked, Cr);
-      V = res.verts; T = res.tris; Cr = res.carry;
+      const res = refineMarked(V, T, marked, Cr, A);
+      V = res.verts; T = res.tris; Cr = res.carry; A = res.adj; cand = res.fresh;
+      if (src) { const s2 = res.src; for (let i = 0; i < s2.length; i++) s2[i] = src[s2[i]]; }
+      src = res.src;
     }
-    return { verts: V, tris: T, carry: Cr, limited };
+    return { verts: V, tris: T, carry: Cr, adj: A, src, limited };
   }
 
   // ---------- mixed filaments in a Bambu project ----------
@@ -1121,39 +1144,137 @@
   // ---------- lasso shapes ----------
   // A closed line (walls = triangles it crosses, indexed into segs) splits the surface in two. The inside is the
   // smaller side; line triangles go to whichever side they lie on. Returns triangle list, or null if not closed.
+  // The areas on each side are flooded side by side, a little at a time, so on a big model only about as much
+  // of the outside is visited as the inside is big: the flood stops once one area is left and it is already
+  // the bigger side (it can only get bigger). Same result as flooding everything.
   function lassoRegion(adj, wall, segs, normals, cent, area) {
     const nT = wall.length;
-    // areas separated by the line, then each area votes on which side of the line it lies
-    const comp = new Int32Array(nT).fill(-1), compA = [], vote = [];
-    const flood = (start, id) => {
-      const st = [start]; comp[start] = id; let a = 0;
-      while (st.length) { const t = st.pop(); a += area[t]; for (let e = 0; e < 3; e++) { const n = adj[t * 3 + e]; if (n >= 0 && wall[n] < 0 && comp[n] < 0) { comp[n] = id; st.push(n); } } }
-      return a;
-    };
+    const lab = new Int32Array(nT).fill(-1);
+    const par = [], q = [], qi = [], lA = [], walls = [], pairs = []; // per label: union-find parent, members (also the queue), queue position, area
+    const find = x => { while (par[x] !== x) { par[x] = par[par[x]]; x = par[x]; } return x; };
     for (let w = 0; w < nT; w++) {
       if (wall[w] < 0) continue;
+      walls.push(w);
       for (let e = 0; e < 3; e++) {
         const t = adj[w * 3 + e];
         if (t < 0 || wall[t] >= 0) continue;
-        if (comp[t] < 0) { compA.push(flood(t, compA.length)); vote.push(0); }
-        vote[comp[t]] += lineSide(t, wall[w], segs, normals, cent);
+        if (lab[t] < 0) { const L = par.length; lab[t] = L; par.push(L); q.push([t]); qi.push(0); lA.push(area[t]); }
+        pairs.push(w, t);
       }
     }
-    if (compA.length < 2) return null; // the line does not close: one area touches both sides
-    let aP = 0, aN = 0;
-    const sign = vote.map((v, i) => { const sg = v >= 0 ? 1 : -1; if (sg > 0) aP += compA[i]; else aN += compA[i]; return sg; });
-    let insideSign;
-    if (aP === 0 || aN === 0) { // all areas voted alike: everything but the biggest area is inside
-      let big = 0; for (let i = 1; i < compA.length; i++) if (compA[i] > compA[big]) big = i;
-      for (let i = 0; i < sign.length; i++) sign[i] = i === big ? -1 : 1;
-      insideSign = 1; aP = 1; aN = 2;
-    } else insideSign = aP <= aN ? 1 : -1;
-    const out = [];
-    for (let t = 0; t < nT; t++) {
-      if (wall[t] >= 0) { if (lineSide(t, wall[t], segs, normals, cent) === insideSign) out.push(t); }
-      else if (sign[comp[t]] === insideSign) out.push(t);
+    if (!par.length) return null;
+    let active = par.map((_, i) => i);
+    const BATCH = 512;
+    let side = null, pv = null; // side: { insideSign, sign(root) }; pv: each wall pair's vote
+    while (true) {
+      const still = [];
+      for (const L of active) {
+        const Q = q[L]; let i = qi[L];
+        const end = Math.min(Q.length, i + BATCH);
+        let a = 0;
+        for (; i < end; i++) {
+          const t = Q[i];
+          for (let e = 0; e < 3; e++) {
+            const n = adj[t * 3 + e];
+            if (n < 0 || wall[n] >= 0) continue;
+            const ln = lab[n];
+            if (ln < 0) { lab[n] = L; Q.push(n); a += area[n]; }
+            else if (ln !== L) { const r1 = find(ln), r2 = find(L); if (r1 !== r2) par[r1] = r2; }
+          }
+        }
+        qi[L] = i; lA[L] += a;
+        if (i < Q.length) still.push(L);
+      }
+      active = still;
+      // which areas are still growing?
+      const open = new Set(); for (const L of active) open.add(find(L));
+      if (open.size > 1) continue;
+      // every area but at most one is complete: work out the sides
+      if (open.size) { const R0 = open.values().next().value; let other = false; for (let L = 0; L < par.length && !other; L++) other = find(L) !== R0; if (!other) continue; } // only one area so far
+      if (!pv) { pv = new Int8Array(pairs.length / 2); for (let k = 0; k < pairs.length; k += 2) pv[k / 2] = lineSide(pairs[k + 1], wall[pairs[k]], segs, normals, cent); }
+      const rootA = new Map(), vote = new Map();
+      for (let L = 0; L < par.length; L++) { const r = find(L); rootA.set(r, (rootA.get(r) || 0) + lA[L]); }
+      for (let k = 0; k < pairs.length; k += 2) { const r = find(lab[pairs[k + 1]]); vote.set(r, (vote.get(r) || 0) + pv[k / 2]); }
+      if (rootA.size < 2 && !open.size) return null; // the line does not close: one area touches both sides
+      if (rootA.size < 2) continue; // one area so far, and it is still growing
+      const sign = new Map(); let aP = 0, aN = 0;
+      for (const [r, a] of rootA) { const sg = vote.get(r) >= 0 ? 1 : -1; sign.set(r, sg); if (sg > 0) aP += a; else aN += a; }
+      const R = open.size ? open.values().next().value : -1;
+      let insideSign;
+      if (aP === 0 || aN === 0) { // all areas voted alike: everything but the biggest area is inside
+        let big = -1, bA = -1; for (const [r, a] of rootA) if (a > bA) { bA = a; big = r; }
+        if (R >= 0 && big !== R) continue; // the growing area might still become the biggest
+        for (const r of rootA.keys()) sign.set(r, r === big ? -1 : 1);
+        insideSign = 1;
+      } else {
+        insideSign = aP <= aN ? 1 : -1;
+        // the growing area only adds to its own side: stop once its side is already the bigger one
+        if (R >= 0 && sign.get(R) === insideSign) continue;
+      }
+      side = { insideSign, sign };
+      break;
     }
+    const out = [];
+    for (const w of walls) if (lineSide(w, wall[w], segs, normals, cent) === side.insideSign) out.push(w);
+    for (let L = 0; L < par.length; L++) if (side.sign.get(find(L)) === side.insideSign) for (const t of q[L]) out.push(t);
     return out;
+  }
+
+  /**
+   * Clean up a lasso shape's edge the way the brush does: every triangle close to the drawn line goes
+   * inside or outside by which side of the line its centre is on (lassoRegion decides some of them by
+   * the strip of triangles the line was traced through, which leaves small steps along the edge).
+   * The line's triangle strip can detour around the line where triangles are long and thin, which
+   * put small pockets on the wrong side; those are reached too, as the band reaches past the largest
+   * strip triangle. Starts at the line's triangles (seeds) and spreads over triangles within reach.
+   * @param {Uint8Array} inside 1 = inside; changed in place.
+   * @returns {number} How many triangles changed.
+   */
+  function lassoEdge(adj, tris, verts, normals, cent, segs, inside, seeds, maxDist) {
+    const nS = segs.length / 6; if (!nS || !seeds.length) return 0;
+    let big = 0;
+    for (const t of seeds) for (let e = 0; e < 3; e++) {
+      const p = tris[t * 3 + e] * 3, q = tris[t * 3 + (e + 1) % 3] * 3;
+      big = Math.max(big, (verts[p] - verts[q]) ** 2 + (verts[p + 1] - verts[q + 1]) ** 2 + (verts[p + 2] - verts[q + 2]) ** 2);
+    }
+    maxDist = Math.min(Math.max(maxDist, Math.sqrt(big) * 1.5), 10);
+    const cell = Math.max(maxDist * 2, 0.25), gk = (i, j, k) => Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(k, 83492791);
+    const grid = new Map();
+    for (let s = 0; s < nS; s++) {
+      const o = s * 6;
+      const i0 = Math.floor(Math.min(segs[o], segs[o + 3]) / cell), i1 = Math.floor(Math.max(segs[o], segs[o + 3]) / cell);
+      const j0 = Math.floor(Math.min(segs[o + 1], segs[o + 4]) / cell), j1 = Math.floor(Math.max(segs[o + 1], segs[o + 4]) / cell);
+      const k0 = Math.floor(Math.min(segs[o + 2], segs[o + 5]) / cell), k1 = Math.floor(Math.max(segs[o + 2], segs[o + 5]) / cell);
+      if ((i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1) > 512) continue; // a very long segment (a gap): skip it
+      for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) for (let k = k0; k <= k1; k++) { const key = gk(i, j, k); let l = grid.get(key); if (!l) grid.set(key, l = []); if (l[l.length - 1] !== s) l.push(s); }
+    }
+    const md2 = maxDist * maxDist;
+    const nearest = t => { // nearest segment within maxDist, or -1
+      const x = cent[t * 3], y = cent[t * 3 + 1], z = cent[t * 3 + 2];
+      const ci = Math.floor(x / cell), cj = Math.floor(y / cell), ck = Math.floor(z / cell);
+      let best = -1, bd = md2;
+      for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) for (let k = ck - 1; k <= ck + 1; k++) {
+        const l = grid.get(gk(i, j, k)); if (!l) continue;
+        for (const s of l) { const o = s * 6, d = segDist2(x, y, z, segs[o], segs[o + 1], segs[o + 2], segs[o + 3], segs[o + 4], segs[o + 5]); if (d <= bd) { bd = d; best = s; } }
+      }
+      return best;
+    };
+    const seen = new Set(), band = [], side = [];
+    const st = [];
+    for (const t of seeds) if (!seen.has(t)) { seen.add(t); st.push(t); }
+    while (st.length) {
+      const t = st.pop(), s = nearest(t);
+      if (s < 0) continue;
+      band.push(t); side.push(lineSide(t, s, segs, normals, cent));
+      for (let e = 0; e < 3; e++) { const n = adj[t * 3 + e]; if (n >= 0 && !seen.has(n)) { seen.add(n); st.push(n); } }
+    }
+    // which side is inside: the side most of the band's inside triangles are on
+    let v = 0; for (let i = 0; i < band.length; i++) v += inside[band[i]] ? side[i] : -side[i];
+    if (!v) return 0;
+    const inSign = v > 0 ? 1 : -1;
+    let changed = 0;
+    for (let i = 0; i < band.length; i++) { const want = side[i] === inSign ? 1 : 0; if (inside[band[i]] !== want) { inside[band[i]] = want; changed++; } }
+    return changed;
   }
 
   // ---------- brush strokes as shapes ----------
@@ -1266,12 +1387,33 @@
    */
   function refineAlongCapsLocal(verts, tris, adj, carry, caps, target, maxTris) {
     if (!caps.length || !adj) return null;
-    const nT = tris.length / 3, nV = verts.length / 3;
-    const info = capsInfo(caps), a = info.all;
+    const a = capsInfo(caps).all;
     let maxR = 0; for (let i = 3; i < caps.length; i += 4) maxR = Math.max(maxR, caps[i]);
-    const m = Math.max(2, maxR) ; // margin around the stroke
-    const x0 = a[0] - m, y0 = a[1] - m, z0 = a[2] - m, x1 = a[3] + m, y1 = a[4] + m, z1 = a[5] + m;
-    // the patch: triangles touching the stroke's box (plus margin)
+    const m = Math.max(2, maxR); // margin around the stroke
+    return refinePatch(verts, tris, adj, carry, [a[0] - m, a[1] - m, a[2] - m, a[3] + m, a[4] + m, a[5] + m], maxTris,
+      (lv, lt, lc, la, mt) => refineAlongCaps(lv, lt, lc, caps, target, mt, la));
+  }
+  /**
+   * refineNear for big models: the same, for a drawn line (outlines and lasso shapes). Same result as
+   * refineNear with every untouched triangle keeping its index; null when the patch can't be refined
+   * on its own (then use refineNear).
+   */
+  function refineNearLocal(verts, tris, adj, carry, pts, target, maxTris) {
+    if (!pts.length || !adj) return null;
+    let x0 = 1e18, y0 = 1e18, z0 = 1e18, x1 = -1e18, y1 = -1e18, z1 = -1e18;
+    for (let i = 0; i < pts.length; i += 3) {
+      x0 = Math.min(x0, pts[i]); x1 = Math.max(x1, pts[i]); y0 = Math.min(y0, pts[i + 1]); y1 = Math.max(y1, pts[i + 1]); z0 = Math.min(z0, pts[i + 2]); z1 = Math.max(z1, pts[i + 2]);
+    }
+    const m = Math.max(2, target * 4);
+    return refinePatch(verts, tris, adj, carry, [x0 - m, y0 - m, z0 - m, x1 + m, y1 + m, z1 + m], maxTris,
+      (lv, lt, lc, la, mt) => refineNear(lv, lt, lc, pts, target, mt, la));
+  }
+  // Cut out the triangles touching box, refine them on their own with refine(verts, tris, carry, adj,
+  // maxTris) (it must return verts, tris, adj and src), and write the result back in place.
+  function refinePatch(verts, tris, adj, carry, box, maxTris, refine) {
+    const nT = tris.length / 3, nV = verts.length / 3;
+    const [x0, y0, z0, x1, y1, z1] = box;
+    // the patch: triangles touching the box
     const R = [];
     for (let t = 0; t < nT; t++) {
       const ia = tris[t * 3] * 3, ib = tris[t * 3 + 1] * 3, ic = tris[t * 3 + 2] * 3;
@@ -1301,7 +1443,7 @@
     }
     const nLV = gv.length;
     const idx = new Int32Array(nR); for (let i = 0; i < nR; i++) idx[i] = i;
-    const res = refineAlongCaps(new Float32Array(lv), lt, [idx], caps, target, maxTris ? maxTris - nT + nR : 0, la);
+    const res = refine(new Float32Array(lv), lt, [idx], la, maxTris ? Math.max(1, maxTris - nT + nR) : 0);
     if (res.tris === lt) return { verts, tris, carry, adj, src: null, limited: res.limited }; // nothing to refine
     // every border edge must still be an edge of one of its triangle's children (no T-junction outside)
     const rt = res.tris, rsrc = res.src, nRT = rt.length / 3, ra = res.adj;
@@ -2274,7 +2416,7 @@
   }
 
   const api = { encodePaint, decodePaint, parseSTL, parse3MF, parsePalette, colorName, hexToRgb, weld, adjacency, faceData,
-    smartFill, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, refineAlongCapsLocal, subdivide, refineNear, pointTriDist2, build3MF,
+    smartFill, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, lassoEdge, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, refineAlongCapsLocal, refineNearLocal, subdivide, refineNear, pointTriDist2, build3MF,
     hexToLab, nearestSlot, segmentParts, segmentLines, suggestLineParts, segmentCombined, suggestCombined, partLabels, suggestParts, growSel, shrinkSel, boundaryChains, cleanEdges, addMix, editMix, deleteSlot, mixKey, addPhysical, permuteFilaments, physicalCount, capsInfo, insideCaps, refineAlongCaps, ditherValue, shadeThreshold, FILAMENT_KEYS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.LabCore = api;
