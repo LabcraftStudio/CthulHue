@@ -21,6 +21,7 @@ def read(*parts):
 
 page = read('app.html')
 core = read('js', 'core.js')
+towers = read('js', 'towers.js')
 app = read('js', 'app.js')
 mixer = read('js', 'mixer.js') + '\n' + read('js', 'sample.js')
 data = read('data', 'bambu-measured-mixes.js') + '\n' + read('data', 'swatch-tiles.js')
@@ -28,11 +29,11 @@ catalog = read('data', 'catalog-polymaker.js') + '\n' + read('data', 'catalog-ba
 templates = read('data', 'template-bambu.js') + '\n' + read('data', 'template-snorca.js')
 
 # A literal "</script" inside a script would end the inlined <script> tag early.
-for name, s in [('core', core), ('app', app), ('mixer', mixer), ('data', data), ('catalog', catalog), ('templates', templates)]:
+for name, s in [('core', core), ('towers', towers), ('app', app), ('mixer', mixer), ('data', data), ('catalog', catalog), ('templates', templates)]:
     assert '</script' not in s.lower(), name
 
 page = (page
-        .replace('<!--CORE-->', '<script id="coreSrc">\n' + core + '\n</script>\n<script>\n' + data + '</script>\n<script>\n' + catalog + '</script>\n<script>\n' + mixer + '\n</script>')
+        .replace('<!--CORE-->', '<script id="coreSrc">\n' + core + '\n</script>\n<script id="towersSrc">\n' + towers + '\n</script>\n<script>\n' + data + '</script>\n<script>\n' + catalog + '</script>\n<script>\n' + mixer + '\n</script>')
         .replace('<!--TEMPLATE-->', '<script>\n' + templates + '</script>')
         .replace('<!--APP-->', '<script type="module">\n' + app + '\n</script>'))
 

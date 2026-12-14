@@ -25,6 +25,22 @@ If you opened a Bambu Studio 3MF, or used **Load palette**, the export keeps tha
 
 Files with mixed filaments can't be uploaded to MakerWorld yet; that's a MakerWorld limit.
 
+## PETG support interface (Eldritch tower)
+
+PETG doesn't stick to PLA, so a PETG support interface peels cleanly off a PLA print. The catch is Bambu's prime tower: it stacks PETG on PLA and falls apart. Turn on **Support towers for PETG interface** in the export sheet and CthulHue swaps it for an **Eldritch tower**:
+
+- A PETG core runs from the plate up to the model's last PETG layer, so PETG always sits on PETG. Above that the tower is hollow, so no PLA is printed on top of the PETG.
+- Around the core, the tower primes each color your model prints at that height, and only those, so it narrows as colors drop out.
+- **Stripes** (the default) builds it as a rectangle with one straight stripe per color. **Round** paints wedges and flares the base on tall towers. **Two towers** keeps a separate PETG tower.
+- PETG is added as a new filament (or use one from your palette), the supports get a PETG interface printed at 40 mm/s, and Bambu's prime tower is turned off.
+
+Steps:
+
+1. Export with the towers on, open the file in Bambu Studio, load PETG in its slot and slice.
+2. Optional but worth it: **Export plate sliced file** in Bambu Studio, then **Read PETG height from a sliced file** in the export sheet and export again. The PETG then stops exactly at the model's last PETG layer instead of an estimate.
+
+Tips from test prints: on tall prints print the support trunks in a matte PLA, not silk (Support filament in Bambu Studio), and very tall models print more reliably split into pieces (Bambu Studio's Cut tool with connectors).
+
 ## Export for Snapmaker Orca and Full Spectrum
 
 With the printer set to **Toolchanger**, **Export 3MF** saves a **Snapmaker Orca** project (version 2.3.3 or newer) for the Snapmaker U1:

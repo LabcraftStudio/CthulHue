@@ -514,6 +514,43 @@ input::placeholder,textarea::placeholder{color:#8a8f98;-webkit-text-fill-color:#
 <div class="sheet" id="exportSheet"><div class="card">
   <h2 id="expTitle">Export for Bambu Studio</h2>
   <label class="field"><span>File name</span><input id="expName" value="Painted model"></label>
+  <div class="toggle" id="twRow"><span>Support towers for PETG interface</span><button class="switch" id="twOn" aria-label="Support towers for PETG interface"></button></div>
+  <div id="twOpts" style="display:none">
+    <p style="margin-top:4px">Prints the supports with a PETG interface, so they peel cleanly off the PLA, and swaps Bambu's prime tower for a tower that can't fall apart.</p>
+    <details id="twHelp" style="margin:0 0 10px;font-size:14px">
+      <summary style="cursor:pointer;font-weight:500">How it works</summary>
+      <p style="margin:6px 0">PETG doesn't stick to PLA. That's why it makes a clean support interface, and also why Bambu's single prime tower falls apart: the PETG layers in it don't bond to the PLA ones.</p>
+      <p style="margin:6px 0"><b>Eldritch tower</b>: one tower with a PETG core from the plate up to the last PETG layer, so PETG always stacks on PETG, and hollow above it, so no PLA is printed on the PETG. Around the core it primes each color your model prints at that height, and only those, so it narrows as colors drop out. <b>Stripes</b> (default) build it as a rectangle with one straight stripe per color. <b>Round</b> paints wedges around the core and flares the base on tall towers. <b>Two towers</b>: a painted color tower and a separate PETG tower. The towers sit front right, so Bambu Studio prints them right after each color change, before your model.</p>
+      <p style="margin:6px 0">The export also sets the PETG interface to print at 40 mm/s, which peels cleaner. If supports break on tall prints, print their trunks in a matte PLA (Support filament in Bambu Studio), not silk.</p>
+      <p style="margin:6px 0"><b>Steps</b></p>
+      <ol style="margin:4px 0 6px;padding-left:20px">
+        <li>Turn this on and export. CthulHue adds PETG as a new filament and sets up the supports.</li>
+        <li>Open the file in Bambu Studio, load PETG in that slot and slice.</li>
+        <li>Optional but worth it: <b>Export plate sliced file</b>, then <b>Read PETG height from a sliced file</b> here and export again.</li>
+      </ol>
+      <p style="margin:6px 0"><b>Why read the sliced file?</b> Before slicing, CthulHue can only guess how high the supports go from the model's overhangs, and Bambu skips some of those, so the guess runs high. The sliced file shows exactly where the model's last PETG layer is, so the PETG stops there, often saving dozens of PETG layers and some print time.</p>
+      <p style="margin:6px 0">Repaint in CthulHue, not in Bambu: the tower is painted from the colors at export time. Merging or swapping filaments in Bambu is fine.</p>
+    </details>
+    <label class="field"><span>Towers</span><select id="twStyle"><option value="stripes" selected>Eldritch tower, stripes</option><option value="eldritch">Eldritch tower, round</option><option value="two">Two towers (color + PETG)</option></select></label>
+    <label class="field"><span>PETG filament</span><select id="twPetg"></select></label>
+    <label class="field" id="twPetgColorRow"><span>Color for the new PETG filament</span><input type="color" id="twPetgColor" value="#FFB81C" style="height:40px;padding:2px"></label>
+    <p id="twPetgNote" style="margin-top:-4px;font-size:13px"></p>
+    <div style="display:flex;gap:8px">
+      <label class="field" style="flex:1"><span>Layer height</span><select id="twLayer"><option value="0.12">0.12 mm</option><option value="0.16" selected>0.16 mm</option><option value="0.2">0.20 mm</option></select></label>
+      <label class="field" style="flex:1"><span>Top interface layers</span><select id="twIface"><option>2</option><option selected>3</option><option>4</option><option>5</option></select></label>
+    </div>
+    <div style="display:flex;gap:8px">
+      <label class="field" style="flex:1"><span>Priming</span><select id="twPrime"><option value="12">Light</option><option value="20" selected>Normal</option><option value="30">Heavy</option></select></label>
+      <label class="field" style="flex:1"><span>PETG tower</span><select id="twPetgH"><option value="auto" selected>To highest overhang</option><option value="full">Full height</option><option value="custom">Set the height…</option></select></label>
+    </div>
+    <label class="field" id="twPetgHRow" style="display:none"><span>PETG tower height (mm)</span><input id="twPetgHmm" type="number" min="1" step="0.1" inputmode="decimal" placeholder="e.g. 39"></label>
+    <button class="btn" id="twSlice" type="button" style="width:100%;margin:2px 0 6px">Read PETG height from a sliced file…</button><input type="file" id="twSliceFile" accept=".3mf,.gcode" hidden>
+    <p id="twSliceNote" style="display:none;margin-top:-2px;font-size:13px"></p>
+    <p id="twPetgHNote" style="display:none;margin-top:-4px;font-size:13px">In Bambu Studio's preview, find the last layer that prints PETG (Filament view, PETG only) and enter its height plus a layer or two. The estimate counts every steep overhang, but Bambu skips some.</p>
+    <label class="field"><span>Model infill</span><select id="twInfill"><option value="15%" selected>15% (typical)</option><option value="5%">5% (decorative)</option><option value="">Keep the project's</option></select></label>
+    <div class="toggle" id="twProfRow" style="display:none"><span>Keep the project's variable layer height</span><button class="switch on" id="twProf" aria-label="Keep variable layer height"></button></div>
+    <p id="twSummary" style="font-size:13px"></p>
+  </div>
   <p id="expNote"></p>
   <div class="foot"><button class="btn" id="xCancel">Cancel</button><button class="btn primary" id="xGo">Export</button></div>
 </div></div>

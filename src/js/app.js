@@ -3400,7 +3400,131 @@ $('bExport').onclick = () => {
       (downloads && n <= 4 ? 'Inside Claude, files are saved as .zip: rename "' + S.name + '.3mf.zip" to end in .3mf before opening.' : '');
     $('xGo').disabled = n > 4;
   }
+  twOpen();
   $('exportSheet').classList.add('open');
+};
+// ---------------- support towers (PETG interface) ----------------
+const TW = window.LabTowers;
+const TW_KEY = 'labcraft.towers';
+let twPrefs = { on: false, style: 'stripes', infill: '15%', layer: '0.16', iface: '3', prime: '20', petgH: 'auto', petgColor: '' };
+try { Object.assign(twPrefs, JSON.parse(localStorage.getItem(TW_KEY) || '{}')); } catch (_) { }
+function twSave() { try { localStorage.setItem(TW_KEY, JSON.stringify(twPrefs)); } catch (_) { } }
+function twOpts() {
+  const addPetg = $('twPetg').value === 'new';
+  const p = { addPetg, petgColor: $('twPetgColor').value || '#FFB81C', petgSlot: addPetg ? -1 : +$('twPetg').value, layerHeight: +$('twLayer').value, interfaceLayers: +$('twIface').value,
+    eldritch: $('twStyle').value !== 'two', layout: $('twStyle').value === 'stripes' ? 'stripes' : undefined, modelInfill: $('twInfill').value, primeColor: +$('twPrime').value, petgFull: $('twPetgH').value === 'full', petgHeight: $('twPetgH').value === 'custom' ? +$('twPetgHmm').value || 0 : 0, keepProfile: $('twProf').classList.contains('on') };
+  if (S.mesh) p.baseSlot = TW.dominantSlot({ verts: S.mesh.verts, tris: S.mesh.tris, paint: S.mesh.paint }, JSON.parse(S.template['Metadata/project_settings.config']), p.petgSlot);
+  return p;
+}
+// With "add PETG as a new filament": a copy of the project with PETG added after the physical filaments
+// (mixes move up one slot) and the paint renumbered to match. The palette itself is left alone.
+function twPrepared(o) {
+  const mesh = { verts: S.mesh.verts, tris: S.mesh.tris, paint: S.mesh.paint };
+  if (!o.addPetg) return { template: S.template, mesh, o };
+  const st0 = JSON.parse(S.template['Metadata/project_settings.config']);
+  const P = C.physicalCount(st0);
+  const r = C.addPhysical(st0, o.petgColor, 1);
+  const paint = Uint8Array.from(mesh.paint, v => v > P ? v + 1 : v);
+  const template = Object.assign({}, S.template, { 'Metadata/project_settings.config': JSON.stringify(r.settings) });
+  const o2 = Object.assign({}, o, { petgSlot: r.slot });
+  if (o2.baseSlot > P) o2.baseSlot++;
+  return { template, mesh: Object.assign(mesh, { paint }), o: o2 };
+}
+function twOpen() {
+  $('twRow').style.display = isTC() ? 'none' : '';
+  const phys = S.palette.filter(p => !p.mixed);
+  const sel = $('twPetg'); sel.innerHTML = '';
+  const add = document.createElement('option');
+  add.value = 'new'; add.textContent = 'Add PETG as a new filament (' + (phys.length + 1) + ')';
+  sel.appendChild(add);
+  for (const p of phys) {
+    const o = document.createElement('option');
+    o.value = p.slot; o.textContent = p.slot + ' · ' + p.name + (p.type ? ' (' + p.type + ')' : '');
+    sel.appendChild(o);
+  }
+  const used = new Set(); if (S.mesh) { used.add(1); for (const s of S.mesh.paint) used.add(s); }
+  for (const p of S.palette) if (p.mixed && used.has(p.slot)) for (const c of p.components || []) used.add(c);
+  const free = phys.filter(p => !used.has(p.slot));
+  // an existing PETG filament if the project has one, otherwise add one
+  const pick = phys.find(p => /PETG/i.test(p.type));
+  sel.value = pick ? pick.slot : 'new';
+  if (twPrefs.petgNewColor) $('twPetgColor').value = twPrefs.petgNewColor;
+  $('twStyle').value = twPrefs.style || 'stripes'; $('twInfill').value = twPrefs.infill != null ? twPrefs.infill : '15%'; $('twLayer').value = twPrefs.layer; $('twIface').value = twPrefs.iface; $('twPrime').value = twPrefs.prime; $('twPetgH').value = twPrefs.petgH;
+  $('twProfRow').style.display = typeof S.template['Metadata/layer_heights_profile.txt'] === 'string' ? '' : 'none';
+  $('twOn').classList.toggle('on', !!twPrefs.on && !isTC());
+  twShow();
+}
+let twLastIfaceSuggest = null;
+function twShow() {
+  const on = $('twOn').classList.contains('on');
+  $('twOpts').style.display = on ? '' : 'none';
+  const cust = $('twPetgH').value === 'custom';
+  $('twPetgHRow').style.display = cust ? '' : 'none'; $('twPetgHNote').style.display = cust ? '' : 'none';
+  if (!on || !S.mesh) return;
+  const o = twOpts();
+  const slotP = S.palette.find(p => p.slot === o.petgSlot);
+  const nPhys = S.palette.filter(p => !p.mixed).length;
+  $('twPetgColorRow').style.display = o.addPetg ? '' : 'none';
+  $('twPetgNote').textContent = o.addPetg
+    ? 'The exported file gets PETG as filament ' + (nPhys + 1) + ' (' + (nPhys + 1) + ' filaments in all), set up for supports: Bambu PETG Basic at 255 °C, slowed to 10 mm³/s. Your palette here doesn\'t change. Load PETG in that slot in Bambu Studio.'
+    : 'Uses filament ' + o.petgSlot + ' for PETG and writes Bambu PETG Basic support settings for it (255 °C, slowed to 10 mm³/s).' + (slotP && slotP.type && !/PETG/i.test(slotP.type) ? ' It is set up as ' + slotP.type + ' now, and anything painted with it will print in PETG.' : '');
+  let an;
+  try { an = TW.analyze({ verts: S.mesh.verts, tris: S.mesh.tris, paint: S.mesh.paint }, o); } catch (e) { console.error(e); $('twSummary').textContent = ''; return; }
+  const f = x => (Math.round(x * 10) / 10).toLocaleString();
+  const lines = [];
+  if (!an.hasOverhang) lines.push('No overhangs steep enough for supports were found (threshold 25°), so this model may not need the towers.');
+  if (an.petgPainted) lines.push('⚠ ' + an.petgPainted.toLocaleString() + ' triangles of the model are painted with this filament. Pick the PETG slot, or repaint them.');
+  const baseP = S.palette.find(p => p.slot === an.baseSlot);
+  lines.push('Base filament: ' + (baseP ? an.baseSlot + ' · ' + baseP.name : an.baseSlot) + ', the color covering the most of the model, for its insides. The tower only primes colors the model prints at each height.');
+  if (o.eldritch && o.layout === 'stripes') {
+    const sp = TW.stripePlan(an, Object.assign({}, TW.DEFAULTS, o), an.petgTop, an.baseSlot);
+    lines.push('Eldritch tower, stripes: ' + f(sp.Lmax) + ' × ' + f(sp.W) + ' mm at its widest, one stripe per color printing at each height, with a PETG core from the plate up to ' + f(an.petgTop) + ' mm' + (o.petgFull ? '' : o.petgHeight > 0 ? ' (your height)' : an.hasOverhang ? ' (highest overhang ' + f(an.overTop) + ' mm)' : '') + ', then an empty slot above it so no PLA is printed on top of the PETG. PETG prints on every layer up to there, about ' + Math.ceil(an.petgTop / o.layerHeight).toLocaleString() + ' layers.');
+    lines.push('Supported area about ' + f(an.overArea) + ' cm²: ' + an.suggestInterface + ' top interface layers suggested (fewer for lots of support).');
+    $('twSummary').innerHTML = lines.map(l => '<span style="display:block;margin:3px 0">' + l.replace(/</g, '&lt;') + '</span>').join('');
+    return;
+  }
+  if (o.eldritch) {
+    lines.push('Eldritch tower: ' + f(an.rColor * 2) + ' mm wide, painted like the color tower, with a PETG core from the plate up to ' + f(an.petgTop) + ' mm' + (o.petgFull ? '' : o.petgHeight > 0 ? ' (your height)' : an.hasOverhang ? ' (highest overhang ' + f(an.overTop) + ' mm)' : '') + ', then hollow above it so no PLA is printed on top of the PETG. PETG prints on every layer up to there, about ' + Math.ceil(an.petgTop / o.layerHeight).toLocaleString() + ' layers.');
+    lines.push('Supported area about ' + f(an.overArea) + ' cm²: ' + an.suggestInterface + ' top interface layers suggested (fewer for lots of support).');
+    $('twSummary').innerHTML = lines.map(l => '<span style="display:block;margin:3px 0">' + l.replace(/</g, '&lt;') + '</span>').join('');
+    return;
+  }
+  lines.push('Color tower: ' + f(an.rColor * 2) + ' mm wide, ' + f(an.colorTop) + ' mm tall, up to ' + an.maxPerLayer + (an.maxPerLayer === 1 ? ' filament' : ' filaments') + ' on one layer.');
+  lines.push('PETG tower: ' + f(an.rPetg * 2) + ' mm wide, ' + f(an.petgTop) + ' mm tall' + (o.petgFull ? '' : o.petgHeight > 0 ? ' (your height)' : an.hasOverhang ? ' (highest overhang ' + f(an.overTop) + ' mm)' : ' (no supported overhangs found)') + '. PETG prints on every layer up to there, about ' + Math.ceil(an.petgTop / o.layerHeight).toLocaleString() + ' layers.');
+  lines.push('Supported area about ' + f(an.overArea) + ' cm²: ' + an.suggestInterface + ' top interface layers suggested (fewer for lots of support).');
+  if (typeof S.template['Metadata/layer_heights_profile.txt'] === 'string') lines.push('This project has variable layer height. Keeping it copies the same layers to both towers; turning it off uses ' + o.layerHeight + ' mm everywhere.');
+  $('twSummary').innerHTML = lines.map(l => '<span style="display:block;margin:3px 0">' + l.replace(/</g, '&lt;') + '</span>').join('');
+}
+$('twOn').onclick = () => { $('twOn').classList.toggle('on'); twPrefs.on = $('twOn').classList.contains('on'); twSave(); twShow(); };
+$('twProf').onclick = () => { $('twProf').classList.toggle('on'); twShow(); };
+$('twPetgHmm').oninput = () => twShow();
+// Read where the model really prints PETG from a sliced plate (Bambu Studio: Export plate sliced file).
+$('twSlice').onclick = () => { $('twSliceFile').value = ''; $('twSliceFile').click(); };
+$('twSliceFile').onchange = async e => {
+  const f = e.target.files && e.target.files[0]; if (!f) return;
+  const note = $('twSliceNote'); note.style.display = ''; note.textContent = 'Reading ' + f.name + '…';
+  try {
+    let gcode = null, info = null;
+    if (/\.gcode$/i.test(f.name)) gcode = await f.text();
+    else {
+      const zip = await JSZip.loadAsync(f);
+      const gname = Object.keys(zip.files).filter(n => /^Metadata\/plate_\d+\.gcode$/.test(n)).sort()[0];
+      if (!gname) throw new Error('this file has no sliced plate in it. In Bambu Studio, slice, then use Export plate sliced file.');
+      gcode = await zip.file(gname).async('string');
+      if (zip.file('Metadata/slice_info.config')) info = await zip.file('Metadata/slice_info.config').async('string');
+    }
+    const r = TW.petgFromSlice(gcode, info, info ? 0 : ($('twPetg').value === 'new' ? S.palette.filter(p => !p.mixed).length + 1 : +$('twPetg').value));
+    if (r.top == null) { note.textContent = r.reason ? 'Couldn\'t find it: ' + r.reason + '.' : 'This slice prints no PETG on the model, so the PETG core isn\'t needed.'; return; }
+    $('twPetgH').value = 'custom'; $('twPetgHmm').value = String(+r.top.toFixed(2));
+    twPrefs.petgH = 'custom'; twSave();
+    note.textContent = 'In this slice the model prints PETG on ' + r.layers + ' layer' + (r.layers === 1 ? '' : 's') + ', the last at ' + (+r.top.toFixed(2)) + ' mm (layer ' + r.layer + '). The PETG height is set to that. Slice again with the same settings so the layers match.';
+    twShow();
+  } catch (err) { console.error(err); note.textContent = 'Couldn\'t read that file: ' + (err && err.message || err); }
+};
+for (const id of ['twPetgColor', 'twInfill', 'twStyle', 'twPetg', 'twLayer', 'twIface', 'twPrime', 'twPetgH']) $(id).onchange = () => {
+  twPrefs.style = $('twStyle').value; twPrefs.petgNewColor = $('twPetgColor').value; twPrefs.infill = $('twInfill').value; twPrefs.layer = $('twLayer').value; twPrefs.iface = $('twIface').value; twPrefs.prime = $('twPrime').value; twPrefs.petgH = $('twPetgH').value;
+  const p = S.palette.find(x => x.slot === +$('twPetg').value); if (p) twPrefs.petgColor = p.color;
+  twSave(); twShow();
 };
 $('xCancel').onclick = () => $('exportSheet').classList.remove('open');
 /**
@@ -3462,7 +3586,13 @@ $('xGo').onclick = async () => {
   $('xGo').disabled = true; $('xGo').textContent = 'Building…';
   try {
     const m = S.mesh;
-    const files = isTC() ? buildSnorca(m, name) : C.build3MF(S.template, { verts: m.verts, tris: m.tris, paint: m.paint }, name);
+    let files;
+    if (isTC()) files = buildSnorca(m, name);
+    else if ($('twOn').classList.contains('on')) {
+      const prep = twPrepared(twOpts());
+      try { files = TW.build(C, prep.template, prep.mesh, name, prep.o).files; }
+      catch (err) { if (err.code === 'nofit') { toast(err.message + ' Scale the model down or turn off support towers.', 8000); $('xGo').disabled = false; $('xGo').textContent = 'Export'; return; } throw err; }
+    } else files = C.build3MF(S.template, { verts: m.verts, tris: m.tris, paint: m.paint }, name);
     const zip = new JSZip();
     for (const p in files) zip.file(p, files[p]);
     const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 }, mimeType: 'model/3mf' });
