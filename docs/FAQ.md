@@ -37,7 +37,7 @@ The model has big triangles. Use **Refine mesh** at the bottom of the Tools pane
 That's the default, so you can paint with the Pencil and turn with your fingers. Turn on **Fingers paint** to paint with a finger.
 
 **Fill colored more (or less) than I expected.**
-Fill spreads over one color only. To stop at a fold in the surface, turn on **Also stop at sharp edges**. To fill a color together with its shading, turn on **Shading counts as one color**. Or make a selection first; fill stays inside it.
+Fill spreads over one color only. To stop at the edge of a part, set **Fill stops at** to **Smart**, then tap **Smaller** or **Bigger** if it guessed wrong. To fill a color together with its shading, turn on **Shading counts as one color**. Or make a selection first; fill stays inside it.
 
 **I can't paint outside an area.**
 Something is selected. Tap **Done** on the bar at the bottom of the screen.
