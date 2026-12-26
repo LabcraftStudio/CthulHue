@@ -503,6 +503,245 @@
     return out;
   }
 
+  // ---------- smart fill ----------
+  // How sharply neighbouring triangles meet depends on how finely a model is meshed: a rounded crease
+  // on a dense sculpt is many tiny bends, so no single edge angle finds it. Smart fill measures the bend
+  // over a fixed distance in mm instead, works out how far the fill would spread for every limit at
+  // once, and stops where the next step would suddenly take in much more (a natural edge).
+
+  /**
+   * Prepare a mesh for smart fill: groups triangles into small patches (big triangles stay on their
+   * own), averages normals over about `win` mm and measures the bend between neighbouring patches.
+   * Depends only on the shape, not the paint, so it can be kept until the mesh changes.
+   * @param {Int32Array} adj @param {Float32Array} normals @param {Float32Array} cent
+   * @param {Float32Array} area
+   * @param {number} win Distance in mm over which bends are measured.
+   * @returns {{win: number, nP: number, patch: Int32Array, area: Float32Array, start: Int32Array, next: Int32Array,
+   *   bend: Uint16Array, round: Uint8Array, parea: Float32Array, pcent: Float32Array}} Patch of each triangle, and patch neighbours in CSR form
+   *   with the bend to each in half degrees.
+   */
+  function fillMap(adj, normals, cent, area, win) {
+    const nT = area.length, patch = new Int32Array(nT).fill(-1), q = new Int32Array(nT);
+    const r2 = (win / 8) * (win / 8), cosP = Math.cos(20 * Math.PI / 180);
+    let nP = 0;
+    for (let s = 0; s < nT; s++) {
+      if (patch[s] >= 0) continue;
+      const sx = cent[s * 3], sy = cent[s * 3 + 1], sz = cent[s * 3 + 2], nx = normals[s * 3], ny = normals[s * 3 + 1], nz = normals[s * 3 + 2];
+      let h = 0, k = 0; q[k++] = s; patch[s] = nP;
+      while (h < k) {
+        const t = q[h++];
+        for (let e = 0; e < 3; e++) {
+          const n = adj[t * 3 + e]; if (n < 0 || patch[n] >= 0) continue;
+          const j = n * 3, dx = cent[j] - sx, dy = cent[j + 1] - sy, dz = cent[j + 2] - sz;
+          if (dx * dx + dy * dy + dz * dz > r2 || normals[j] * nx + normals[j + 1] * ny + normals[j + 2] * nz < cosP) continue;
+          patch[n] = nP; q[k++] = n;
+        }
+      }
+      nP++;
+    }
+    const pa = new Float32Array(nP), pc = new Float32Array(nP * 3); let A = new Float32Array(nP * 3), B = new Float32Array(nP * 3);
+    for (let t = 0; t < nT; t++) {
+      const p = patch[t], w = area[t]; pa[p] += w;
+      for (let k = 0; k < 3; k++) { pc[p * 3 + k] += cent[t * 3 + k] * w; A[p * 3 + k] += normals[t * 3 + k] * w; }
+    }
+    for (let p = 0; p < nP; p++) {
+      const w = pa[p] || 1, l = Math.hypot(A[p * 3], A[p * 3 + 1], A[p * 3 + 2]) || 1;
+      for (let k = 0; k < 3; k++) { pc[p * 3 + k] /= w; A[p * 3 + k] /= l; }
+    }
+    // patch neighbours; `raw` is the sharpest outward fold between the two patches, in degrees
+    const cnt = new Int32Array(nP + 1);
+    for (let t = 0; t < nT; t++) for (let e = 0; e < 3; e++) { const n = adj[t * 3 + e]; if (n >= 0 && patch[n] !== patch[t]) cnt[patch[t] + 1]++; }
+    for (let p = 0; p < nP; p++) cnt[p + 1] += cnt[p];
+    const byP = new Int32Array(cnt[nP]), byE = new Int32Array(cnt[nP]), at = cnt.slice(0, nP);
+    for (let t = 0; t < nT; t++) for (let e = 0; e < 3; e++) { const n = adj[t * 3 + e]; if (n >= 0 && patch[n] !== patch[t]) { const o = at[patch[t]]++; byP[o] = patch[n]; byE[o] = t * 3 + e; } }
+    const start = new Int32Array(nP + 1), next = new Int32Array(cnt[nP]), raw = new Float32Array(cnt[nP]), slot = new Int32Array(nP).fill(-1);
+    let w = 0;
+    for (let p = 0; p < nP; p++) {
+      start[p] = w;
+      for (let o = cnt[p]; o < cnt[p + 1]; o++) {
+        const n = byP[o], t = (byE[o] / 3) | 0, i = t * 3, j = adj[byE[o]] * 3;
+        let s = slot[n]; if (s < start[p]) { s = slot[n] = w++; next[s] = n; raw[s] = 0; }
+        const d = normals[i] * normals[j] + normals[i + 1] * normals[j + 1] + normals[i + 2] * normals[j + 2];
+        if (d > 0.94) continue; // under 20°: not a hard edge
+        const out = (normals[i] - normals[j]) * (cent[j] - cent[i]) + (normals[i + 1] - normals[j + 1]) * (cent[j + 1] - cent[i + 1]) + (normals[i + 2] - normals[j + 2]) * (cent[j + 2] - cent[i + 2]);
+        if (out <= 0) raw[s] = Math.max(raw[s], Math.acos(Math.max(-1, d)) * 180 / Math.PI);
+      }
+    }
+    start[nP] = w;
+    // average normals over about a quarter of the window: more would blur creases away, less leaves
+    // mesh noise in. Big triangles have no close neighbours and keep their own.
+    const r = win / 2, k2 = 1 / (r * r), size = new Float32Array(nP);
+    for (let p = 0; p < nP; p++) size[p] = Math.sqrt(pa[p]);
+    let vs = 0, vw = 0; // how far one pass spreads (mean square), from a sample
+    for (let p = 0, every = Math.max(1, nP >> 13); p < nP; p += every) {
+      let sw = pa[p], sd = 0;
+      for (let o = start[p]; o < start[p + 1]; o++) { const n = next[o], i = p * 3, j = n * 3, d2 = (pc[i] - pc[j]) ** 2 + (pc[i + 1] - pc[j + 1]) ** 2 + (pc[i + 2] - pc[j + 2]) ** 2, f = pa[n] * Math.exp(-d2 * k2); sw += f; sd += f * d2; }
+      vs += sd / sw * pa[p]; vw += pa[p];
+    }
+    const passes = Math.max(1, Math.min(12, Math.round(win * win * 0.055 / (vs / vw || 1))));
+    for (let pass = 0; pass < passes; pass++) {
+      for (let p = 0; p < nP; p++) {
+        const i = p * 3; let x = A[i] * pa[p], y = A[i + 1] * pa[p], z = A[i + 2] * pa[p];
+        for (let o = start[p]; o < start[p + 1]; o++) {
+          const n = next[o], j = n * 3, dx = pc[i] - pc[j], dy = pc[i + 1] - pc[j + 1], dz = pc[i + 2] - pc[j + 2];
+          const f = pa[n] * Math.exp(-(dx * dx + dy * dy + dz * dz) * k2);
+          x += A[j] * f; y += A[j + 1] * f; z += A[j + 2] * f;
+        }
+        const l = Math.hypot(x, y, z) || 1; B[i] = x / l; B[i + 1] = y / l; B[i + 2] = z / l;
+      }
+      const T = A; A = B; B = T;
+    }
+    // bend over `win` mm. Hollows separate parts; soft outward bends (the round of an arm) count for
+    // less, hard outward edges (the rim of a box) in full.
+    const bend = new Uint16Array(w), round = new Uint8Array(w); // round: 1 = a soft outward bend
+    for (let p = 0; p < nP; p++) for (let o = start[p]; o < start[p + 1]; o++) {
+      const n = next[o], i = p * 3, j = n * 3, d = Math.min(1, A[i] * A[j] + A[i + 1] * A[j + 1] + A[i + 2] * A[j + 2]);
+      const dx = pc[j] - pc[i], dy = pc[j + 1] - pc[i + 1], dz = pc[j + 2] - pc[i + 2];
+      const D = Math.max(Math.hypot(dx, dy, dz), (size[p] + size[n]) * 0.4, 1e-6);
+      let a = Math.acos(Math.max(-1, d)) * 180 / Math.PI * Math.max(1, win / D);
+      if ((A[i] - A[j]) * dx + (A[i + 1] - A[j + 1]) * dy + (A[i + 2] - A[j + 2]) * dz <= 0) { a *= 0.35; if (raw[o] < a) round[o] = 1; }
+      bend[o] = Math.round(Math.min(180, Math.max(a, raw[o])) * 2);
+    }
+    return { win, nP, patch, area, start, next, bend, round, parea: pa, pcent: pc };
+  }
+
+  /**
+   * How far a fill from `seed` spreads for every bend limit at once, and the natural places to stop.
+   * @param {object} map From {@link fillMap}.
+   * @param {number} seed Tapped triangle.
+   * @param {Uint8Array} ok Per triangle: 1 where the fill may go (same colour, not on an outline).
+   * @returns {{level: Uint16Array, order: Int32Array, stops: {limit: number, area: number}[], auto: number}}
+   *   `level` = lowest limit (half degrees) that reaches each patch, `order` = patches reached, `stops` =
+   *   natural sizes from small to large (the last one is everything), `auto` = index of the best one.
+   */
+  function fillLevels(map, seed, ok) {
+    const { nP, patch, start, next, bend, round, parea } = map, NB = 361;
+    const okP = new Uint8Array(nP);
+    for (let t = 0; t < patch.length; t++) if (ok[t]) okP[patch[t]] = 1;
+    // Prim's algorithm with one bucket per half degree
+    const level = new Uint16Array(nP).fill(65535), done = new Uint8Array(nP), order = [], bk = Array.from({ length: NB }, () => []);
+    const s0 = patch[seed]; level[s0] = 0; bk[0].push(s0);
+    const cum = new Float64Array(NB), cumR = new Float64Array(NB), over = new Uint8Array(nP); let a = 0, aR = 0; // over: 1 = reached by getting over a round bend
+    for (let b = 0; b < NB; b++) {
+      while (bk[b].length) {
+        const p = bk[b].pop(); if (done[p]) continue;
+        done[p] = 1; order.push(p); a += parea[p]; if (over[p]) aR += parea[p];
+        for (let o = start[p]; o < start[p + 1]; o++) {
+          const n = next[o]; if (done[n] || !okP[n]) continue;
+          const L = bend[o] > b ? bend[o] : b;
+          if (L < level[n]) { level[n] = L; over[n] = bend[o] > b ? round[o] : over[p]; bk[L].push(n); }
+        }
+      }
+      cum[b] = a; cumR[b] = aR;
+    }
+    // a stop: the area would grow by 12% or more within the next degree (1% at a hard edge). Bigger jumps and sharper
+    // bends make better stops; the round of a ball or a fingertip makes a poor one.
+    const found = [], minA = 2 * map.win * map.win;
+    for (let b = 1; b + 1 < NB; b++) {
+      const was = cum[b - 1]; if (was < minA || was > a * 0.995) continue;
+      const g = cum[b + 1] / was, hard = b >= 100; // over 50°: worth a stop even for a small face
+      if (g < (hard ? 1.01 : 1.12)) continue;
+      const score = Math.max(hard ? 0.06 : 0, Math.log(g) * Math.min(1, (b / 40) ** 2) * (1 - 0.6 * (cumR[b + 1] - cumR[b - 1]) / (cum[b + 1] - was))), last = found[found.length - 1];
+      const stop = { limit: b - 1, area: was, score };
+      if (last && (b - 1 - last.limit < 3 || was < last.area * (hard ? 1.01 : 1.15))) { if (score > last.score) found[found.length - 1] = stop; }
+      else found.push(stop);
+    }
+    const stops = found.filter(s => s.score >= 0.05);
+    stops.push({ limit: NB - 1, area: a, score: 0.15 }); // everything, unless there's a clearly better stop
+    let auto = stops.length - 1; stops.forEach((s, i) => { if (s.score > stops[auto].score) auto = i; });
+    return { level, order: Int32Array.from(order), stops, auto };
+  }
+
+  /**
+   * The triangles of one of fillLevels' stops, with the edge moved onto the crease it stopped at and
+   * smoothed.
+   * @param {object} map @param {object} levels @param {number} limit A stop's `limit`.
+   * @param {number} seed @param {Uint8Array} ok As for fillLevels.
+   * @param {Int32Array} adj @param {Float32Array} normals @param {Float32Array} cent
+   * @returns {number[]}
+   */
+  function fillRegion(map, levels, limit, seed, ok, adj, normals, cent) {
+    const { nP, patch, start, next, bend, win, parea, pcent } = map, nT = patch.length, { level, order } = levels;
+    const inP = new Uint8Array(nP), inT = new Uint8Array(nT);
+    for (const p of order) if (level[p] <= limit) inP[p] = 1;
+    // 1. The limit stops the fill at the foot of a crease. Let the fill and the surface beyond it both
+    //    grow over the crease, lowest bend first: they meet along its deepest line.
+    const zone = new Uint8Array(nP), band = [], beyond = [], far = new Float32Array(nP); // zone: 1 = near the edge, 2 = just past that
+    const apart = (p, n) => Math.hypot(pcent[p * 3] - pcent[n * 3], pcent[p * 3 + 1] - pcent[n * 3 + 1], pcent[p * 3 + 2] - pcent[n * 3 + 2]);
+    for (let ring = order.filter(p => inP[p]); ring.length;) {
+      const nx = [];
+      for (const p of ring) for (let o = start[p]; o < start[p + 1]; o++) {
+        const n = next[o]; if (inP[n] || zone[n] || level[n] === 65535) continue;
+        far[n] = far[p] + apart(p, n);
+        if (far[n] < win * 1.2) { zone[n] = 1; band.push(n); nx.push(n); } else { zone[n] = 2; beyond.push(n); }
+      }
+      ring = nx;
+    }
+    if (band.length) {
+      const side = new Uint8Array(nP), bk = Array.from({ length: 361 }, () => []);
+      const grow = (p, l, b) => { for (let o = start[p]; o < start[p + 1]; o++) { const n = next[o]; if (zone[n] === 1 && !side[n]) bk[Math.max(b, bend[o])].push(n, l); } };
+      // a bump too small to reach past the edge zone: taken in if it's a speck or just the
+      // bottom of a crease with the fill on both sides, otherwise it stays out
+      const seen = new Uint8Array(nP), speck = win * win / 2;
+      for (const s of band) {
+        if (seen[s]) continue;
+        const c = [s]; let open = false, a = 0; seen[s] = 1;
+        for (let i = 0; i < c.length; i++) { a += parea[c[i]]; for (let o = start[c[i]]; o < start[c[i] + 1]; o++) { const n = next[o]; if (zone[n] === 2) open = true; else if (zone[n] === 1 && !seen[n]) { seen[n] = 1; c.push(n); } } }
+        if (open) continue;
+        const top = c.reduce((x, p) => far[p] > far[x] ? p : x, s);
+        if (a < speck || far[top] < win * 0.6) { for (const p of c) side[p] = 1; continue; }
+        beyond.push(top); side[top] = 2; // its farthest point holds its ground
+      }
+      for (const p of beyond) grow(p, 2, 0);
+      for (const p of order) if (inP[p]) grow(p, 1, 0);
+      for (let b = 0; b < 361; b++) for (let i = 0; i < bk[b].length; i += 2) { const p = bk[b][i]; if (side[p]) continue; side[p] = bk[b][i + 1]; grow(p, side[p], b); }
+      for (const p of band) if (side[p] === 1) inP[p] = 1;
+    }
+    for (let t = 0; t < nT; t++) if (ok[t] && inP[patch[t]]) inT[t] = 1;
+    // 2. Smooth the edge, triangle by triangle: average in/out over a small distance and cut at half.
+    //    Where the crease is faint its exact line is a guess, so there the edge is evened out further.
+    //    Hard folds are left exactly where they are.
+    const cross = (t, e) => { const n = adj[t * 3 + e]; return n >= 0 && ok[n] && normals[t * 3] * normals[n * 3] + normals[t * 3 + 1] * normals[n * 3 + 1] + normals[t * 3 + 2] * normals[n * 3 + 2] > 0.9 ? n : -1; };
+    const near = new Int32Array(nT).fill(-1), all = [];
+    for (let t = 0; t < nT; t++) if (ok[t]) for (let e = 0; e < 3; e++) { const n = cross(t, e); if (n >= 0 && inT[n] !== inT[t]) { near[t] = all.length; all.push(t); break; } }
+    if (all.length) {
+      let len = 0; // average distance between neighbours along the edge
+      for (const t of all) { const n = Math.max(0, adj[t * 3]); len += Math.hypot(cent[t * 3] - cent[n * 3], cent[t * 3 + 1] - cent[n * 3 + 1], cent[t * 3 + 2] - cent[n * 3 + 2]); }
+      len = len / all.length || 1;
+      const reach = Math.max(4, Math.min(24, Math.round(win * 1.2 / len))); // in triangles
+      for (let k = 0, i = 0; k < reach; k++) for (const end = all.length; i < end; i++) for (let e = 0; e < 3; e++) { const n = cross(all[i], e); if (n >= 0 && near[n] < 0) { near[n] = all.length; all.push(n); } }
+      const N = all.length, nb = new Int32Array(N * 3).fill(-1), w1 = new Float32Array(N * 3), w2 = new Float32Array(N * 3), k2 = 16 / (win * win);
+      const fold = p => { let b = 0; for (let o = start[p]; o < start[p + 1]; o++) if (bend[o] > b) b = bend[o]; return b / 2; };
+      const soft = Float32Array.from(all, t => fold(patch[t]));
+      for (let i = 0; i < N; i++) for (let e = 0; e < 3; e++) {
+        const t = all[i], n = cross(t, e); if (n < 0 || near[n] < 0) continue;
+        const dx = cent[t * 3] - cent[n * 3], dy = cent[t * 3 + 1] - cent[n * 3 + 1], dz = cent[t * 3 + 2] - cent[n * 3 + 2], o = i * 3 + e, b = (soft[i] + soft[near[n]]) / 2;
+        nb[o] = near[n]; w1[o] = Math.exp(-(dx * dx + dy * dy + dz * dz) * k2); w2[o] = w1[o] * Math.exp(-(b * b) / 400);
+      }
+      let V = Float32Array.from(all, t => inT[t]), W = new Float32Array(N);
+      const run = (w, times) => { while (times-- > 0) { for (let i = 0; i < N; i++) { let v = V[i], s = 1; for (let o = i * 3; o < i * 3 + 3; o++) if (nb[o] >= 0) { v += V[nb[o]] * w[o]; s += w[o]; } W[i] = v / s; } const T = V; V = W; W = T; } };
+      const budget = Math.max(1, Math.floor(2e7 / N));
+      run(w2, Math.min(budget, Math.round((win / len) ** 2 * 1.2), 120));
+      for (let i = 0; i < N; i++) V[i] = V[i] >= 0.5 ? 1 : 0;
+      run(w1, Math.min(budget, Math.round((win / len) ** 2 * 0.25) + 2, 40));
+      for (let i = 0; i < N; i++) inT[all[i]] = V[i] >= 0.5 ? 1 : 0;
+    }
+    // 3. only what is joined to the tapped triangle
+    inT[seed] = 1;
+    const out = [seed], seen = new Uint8Array(nT); seen[seed] = 1;
+    for (let i = 0; i < out.length; i++) for (let e = 0; e < 3; e++) { const n = adj[out[i] * 3 + e]; if (n >= 0 && inT[n] && !seen[n]) { seen[n] = 1; out.push(n); } }
+    // 4. Take in what would be left over: specks inside the area, and thin slivers between it and
+    //    another colour.
+    const speck = win * win / 2, sliver = win * win * 3, tried = new Uint8Array(nT);
+    for (let i = 0, end = out.length; i < end; i++) for (let e = 0; e < 3; e++) {
+      const s = adj[out[i] * 3 + e]; if (s < 0 || !ok[s] || seen[s] || tried[s]) continue;
+      const c = [s]; let a = 0, side = false; tried[s] = 1;
+      for (let h = 0; h < c.length && a < sliver; h++) { a += map.area[c[h]]; for (let f = 0; f < 3; f++) { const n = adj[c[h] * 3 + f]; if (n < 0 || seen[n]) continue; if (!ok[n]) side = true; else if (!tried[n]) { tried[n] = 1; c.push(n); } else if (!c.includes(n)) a = 1e9; } }
+      if (a < (side ? sliver : speck)) for (const t of c) { seen[t] = 1; out.push(t); }
+    }
+    return out;
+  }
+
   // Flood over connected triangles that share the seed's color.
   function sameColorFill(seed, adj, paint, mark, wall) {
     const col = paint[seed];
@@ -2416,7 +2655,7 @@
   }
 
   const api = { encodePaint, decodePaint, parseSTL, parse3MF, parsePalette, colorName, hexToRgb, weld, adjacency, faceData,
-    smartFill, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, lassoEdge, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, refineAlongCapsLocal, refineNearLocal, subdivide, refineNear, pointTriDist2, build3MF,
+    smartFill, fillMap, fillLevels, fillRegion, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, lassoEdge, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, refineAlongCapsLocal, refineNearLocal, subdivide, refineNear, pointTriDist2, build3MF,
     hexToLab, nearestSlot, segmentParts, segmentLines, suggestLineParts, segmentCombined, suggestCombined, partLabels, suggestParts, growSel, shrinkSel, boundaryChains, cleanEdges, addMix, editMix, deleteSlot, mixKey, addPhysical, permuteFilaments, physicalCount, capsInfo, insideCaps, refineAlongCaps, ditherValue, shadeThreshold, FILAMENT_KEYS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.LabCore = api;

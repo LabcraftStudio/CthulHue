@@ -33,8 +33,11 @@ Soft shading prints as real mixed colors arranged in a fine pattern. See [Filame
 ## Fill
 
 - **Solid**: tap a color area and it fills with the current color. Fill only spreads over the color you tapped, so neighboring colors stay as they are. Hover with the Pencil or mouse to preview first.
+  - **Fill stops at** sets how far it spreads inside that color:
+    - **Color**: the whole color area.
+    - **Smart**: also stops where the shape changes, like the edge of a hat, an eye or an arm. There's no angle to set. If it took too much or too little, tap **Smaller** or **Bigger** in the bar that opens (or press `[` and `]`): it steps through the natural sizes around the spot you tapped, and all of it counts as one undo step.
+    - **Angle**: stops where the surface folds more than the **Edge angle**. Useful on boxy models when you want one exact limit.
   - **Shading counts as one color**: fill a color together with any shading on it.
-  - **Also stop at sharp edges**: the fill stops where the surface folds more than the **Edge angle**. Handy for painting one face of a box.
 - **Gradient**: start on a color and drag. That color area shades from its own color where you start to the current color where you lift.
   - **Shade steps** works as for the Soft brush.
   - **Smooth up/down (Bambu gradient)**: instead of stepped mixes, Bambu Studio blends two plain filaments layer by layer from bottom to top. Bambu AMS only, and both colors must be plain filaments (not mixes).

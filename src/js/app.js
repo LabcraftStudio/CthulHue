@@ -48,7 +48,7 @@ const S = {
   mesh: null, // {verts, tris, paint, wall, adj, normals, cent, area, nT}
   segs: [],   // outline segments, flat [ax,ay,az,bx,by,bz,...]; walls point into this (append-only)
   lines: [],  // outline polylines for display: Float32Array of xyz (already lifted off the surface)
-  edges: load('labcraft.edges', false), fillShade: load('labcraft.fillShade', false), imgColors: load('labcraft.imgColors', 'mix'), imgMixes: load('labcraft.imgMixes', 8), imgDetail: load('labcraft.imgDetail', 0.5), imgOpacity: load('labcraft.imgOpacity', 55), brushMode: load('labcraft.brushMode', 'hard'), flow: load('labcraft.flow', 25), shSteps: load('labcraft.shSteps', 6), fillMode: load('labcraft.fillMode', 'solid'), smoothGrad: load('labcraft.smoothGrad', false), printer: load('labcraft.printer', 'bambu'), sym: 'off', symCtr: null, symSetting: false, symTaps: [], selMode: 'new', free: load('labcraft.free', false), creases: load('labcraft.creases', false), cavity: load('labcraft.cavity', false),
+  fillStop: load('labcraft.fillStop', load('labcraft.edges', false) ? 'smart' : 'color'), fillShade: load('labcraft.fillShade', false), imgColors: load('labcraft.imgColors', 'mix'), imgMixes: load('labcraft.imgMixes', 8), imgDetail: load('labcraft.imgDetail', 0.5), imgOpacity: load('labcraft.imgOpacity', 55), brushMode: load('labcraft.brushMode', 'hard'), flow: load('labcraft.flow', 25), shSteps: load('labcraft.shSteps', 6), fillMode: load('labcraft.fillMode', 'solid'), smoothGrad: load('labcraft.smoothGrad', false), printer: load('labcraft.printer', 'bambu'), sym: 'off', symCtr: null, symSetting: false, symTaps: [], selMode: 'new', free: load('labcraft.free', false), creases: load('labcraft.creases', false), cavity: load('labcraft.cavity', false),
   slot: 1, tool: 'brush', size: 3, angle: 30, detail: 0.35, lineDetail: 0.1, stream: load('labcraft.stream', 60), brushStream: load('labcraft.brushStream', 25), pressure: true, finger: false,
   parts: null, partsMethod: 'lines', showParts: true, sel: null, step: 1, smooth: 2,
   undo: [], redo: [], name: 'Painted model', checking: false,
@@ -1549,6 +1549,7 @@ const cube = (() => {
  * @param {Uint8Array} paint 1-based slots per triangle.
  */
 function setMesh(verts, tris, paint) {
+  lastFill = null; showFillBar();
   S.undo = []; S.redo = []; S.segs = []; S.lines = []; S.parts = null; S.sel = null; closeSel();
   S.symCtr = null; S.symTaps = []; try { if (S.symSetting) setSymSetting(false); } catch (_) {}
   try { if (partLines) partLines.visible = false; } catch (_) {}
@@ -2316,6 +2317,7 @@ function restore(st) {
   try { updateSelOutline(); } catch (_) {}
 }
 function updateUndo() {
+  if (lastFill && S.undo[S.undo.length - 1] !== lastFill.step) { lastFill = null; showFillBar(); } // something else happened since
   $('bUndo').disabled = !S.undo.length; $('bRedo').disabled = !S.redo.length;
   $('undoN').textContent = S.undo.length ? S.undo.length : '';
   $('bUndo').title = S.undo.length + ' step' + (S.undo.length === 1 ? '' : 's') + ' to undo (⌘Z)';
@@ -2367,14 +2369,57 @@ function region(t) {
   const mark = new Uint8Array(m.nT);
   let R, colorOnly = null;
   // Fill works like a paint bucket: it spreads only over the colour that was tapped, so neighbouring
-  // colours (and earlier work) are never painted over. Sharp edges can stop it too (Edges switch).
+  // colours (and earlier work) are never painted over. The shape can stop it too (Fill stops at: Smart or Angle).
   // With "Shading counts as one color" on, a colour and the shading mixes made from it fill together.
-  if (S.tool === 'fill' && S.fillShade) R = shadeAwareFill(seed, S.edges ? S.angle : 180);
-  else if (S.tool === 'fill') { R = C.smartFill(seed, S.edges ? S.angle : 180, m.adj, m.normals, mark, m.wall, m.paint); colorOnly = m.paint[seed]; }
+  const limit = S.fillStop === 'angle' ? S.angle : 180;
+  smartInfo = null;
+  if (smartOn()) { smartInfo = smartLevels(seed); return smartTris(smartInfo); }
+  if (S.tool === 'fill' && S.fillShade) R = shadeAwareFill(seed, limit);
+  else if (S.tool === 'fill') { R = C.smartFill(seed, limit, m.adj, m.normals, mark, m.wall, m.paint); colorOnly = m.paint[seed]; }
   else if (S.tool === 'parts') return partTris(t);
   else { R = C.sameColorFill(seed, m.adj, m.paint, mark, m.wall); colorOnly = m.paint[seed]; }
   if (S.lines.length) R = R.concat(C.absorbWalls(R, m.adj, m.wall, S.segs, m.normals, m.cent, m.paint, colorOnly));
   return R;
+}
+// ---------------- smart fill ----------------
+// Fill picks where to stop by itself (see C.fillLevels) and remembers the other natural sizes, so the
+// bar that opens after a tap can make the same fill smaller or bigger.
+const smartOn = () => S.tool === 'fill' && S.fillMode === 'solid' && S.fillStop === 'smart';
+let smartInfo = null; // of the last region(): what smartLevels returned
+let lastFill = null;  // smartInfo of the fill just painted, plus its undo step
+/** All sizes a smart fill from triangle `seed` could have; `at` is the chosen one. */
+function smartLevels(seed) {
+  const m = S.mesh;
+  // bends are measured over a distance that suits the model's size: 1.3 mm on a 54 mm model
+  if (!m.fillMap) m.fillMap = C.fillMap(m.adj, m.normals, m.cent, m.area, Math.min(4, Math.max(0.4, S.diag / 43)));
+  const ok = new Uint8Array(m.nT), col = m.paint[seed], B = S.fillShade ? baseColorOf(seed) : 0;
+  for (let t = 0; t < m.nT; t++) if (m.wall[t] < 0 && (S.fillShade ? baseColorOf(t) === B : m.paint[t] === col)) ok[t] = 1;
+  const levels = C.fillLevels(m.fillMap, seed, ok);
+  return { mesh: m, seed, ok, levels, at: levels.auto, col: S.fillShade ? null : col };
+}
+function smartTris(f) {
+  const m = f.mesh, R = C.fillRegion(m.fillMap, f.levels, f.levels.stops[f.at].limit, f.seed, f.ok, m.adj, m.normals, m.cent);
+  return S.lines.length ? R.concat(C.absorbWalls(R, m.adj, m.wall, S.segs, m.normals, m.cent, m.paint, f.col)) : R;
+}
+function showFillBar() {
+  const f = lastFill, n = f ? f.levels.stops.length : 0;
+  $('fillbar').classList.toggle('open', n > 1);
+  if (n < 2) return;
+  $('fillInfo').textContent = 'Fill size ' + (f.at + 1) + ' of ' + n;
+  $('bFillLess').disabled = f.at === 0; $('bFillMore').disabled = f.at === n - 1;
+}
+/** Redo the last smart fill one size smaller (-1) or bigger (+1); it stays a single undo step. */
+function resizeFill(dir) {
+  const f = lastFill;
+  if (!f || painting || S.busy || !f.levels.stops[f.at + dir] || S.undo[S.undo.length - 1] !== f.step) return;
+  clearPreview();
+  lastFill = null; // so the steps below don't close the bar
+  const slot = S.slot; S.slot = f.slot;
+  S.undo.pop(); applyPaintStep(f.step, true);
+  f.at += dir;
+  beginStroke(); applyTris(smartTris(f).filter(inSel)); endStroke();
+  S.slot = slot; renderPalette(); status();
+  f.step = S.undo[S.undo.length - 1]; lastFill = f; showFillBar();
 }
 /**
  * Like C.smartFill with paint, but compares base colours (baseColorOf), so a colour's shading steps
@@ -2465,7 +2510,7 @@ function showRegion(list) {
   const memo = {};
   for (const t of list) { const s = S.mesh.paint[t]; triColor(t, memo[s] || (memo[s] = lighten(paintColor(t)))); }
   const has = new Uint8Array(S.mesh.nT); for (const t of list) has[t] = 1; // a Set of millions of triangles took ~0.2 s
-  preview = { tris: list, has };
+  preview = { tris: list, has, smart: smartOn() ? smartInfo : null };
 }
 function placeRing(hit, radius) {
   ring.visible = true;
@@ -2490,6 +2535,7 @@ function hover(cx, cy) {
     else if (S.tool === 'outline') { clearPreview(); placeRing(hit, Math.max(S.detail, S.diag / 150)); }
     else if (S.tool === 'select' && S.sel) { hideRing(); clearPreview(); }
     else if (S.tool === 'parts' && !(S.parts && S.mesh.part)) { hideRing(); }
+    else if (S.tool === 'fill' && S.mesh.paint[hit.t] === S.slot) { hideRing(); clearPreview(); } // already this colour
     else { hideRing(); if (!preview || !preview.has[hit.t]) showRegion(region(hit.t)); }
   });
 }
@@ -2684,6 +2730,7 @@ view.addEventListener('pointerdown', e => {
   if (!hit) return; // missed the model: the stroke turns the view instead
   e.stopPropagation(); e.preventDefault();
   if (S.checking) endChecks();
+  const hovered = preview;
   clearPreview();
   if (S.symSetting) { setMirrorFromTap(hit.p); return; }
   beginStroke();
@@ -2713,8 +2760,14 @@ view.addEventListener('pointerdown', e => {
     painting = { id: e.pointerId, last: [e.clientX, e.clientY], touch: e.pointerType === 'touch', grad: g };
     try { view.setPointerCapture(e.pointerId); } catch (_) {}
   } else {
-    applyTris(S.sel && S.sel.mask[hit.t] ? S.sel.list : region(hit.t).filter(inSel));
+    const inside = S.sel && S.sel.mask[hit.t], smart = !inside && smartOn(), nU = S.undo[S.undo.length - 1];
+    // paint what the hover preview showed, if there was one here
+    const seen = smart && hovered && hovered.smart && hovered.smart.mesh === S.mesh && hovered.has[hit.t];
+    if (seen) smartInfo = hovered.smart;
+    applyTris(inside ? S.sel.list : (seen ? hovered.tris : region(hit.t)).filter(inSel));
     endStroke();
+    const step = S.undo[S.undo.length - 1];
+    if (smart && step !== nU) { lastFill = Object.assign(smartInfo, { step, slot: S.slot }); showFillBar(); }
   }
 }, true);
 view.addEventListener('pointermove', e => {
@@ -2825,7 +2878,7 @@ for (const id of ['tools', 'palette']) {
 const HINTS = {
   brush: 'Pencil paints, fingers turn and zoom. Streamline smooths out hand wobble (higher = smoother; the paint trails the tip a little and catches up when you lift). With a mouse: left paints, right drag turns, shift + right drag pans.',
   outline: 'Draw a line on the model; Fill stops at it. End near where you started to close the shape. Streamline smooths out hand wobble (higher = smoother, slightly less exact). Smaller line detail = crisper color edge.',
-  fill: 'Tap a color to fill it. Fill only spreads over the color you tap, so other colors stay as they are. Turn on "Shading counts as one color" to fill a color together with its shading. It also stops at sharp edges when that switch is on. Hover with Pencil or mouse to preview first.',
+  fill: 'Tap a color to fill it. Fill only spreads over the color you tap, so other colors stay as they are. Smart also stops where the shape changes, like the edge of a hat or an eye; if it took too much or too little, tap Smaller or Bigger. Angle stops at folds sharper than the angle you set. Turn on "Shading counts as one color" to fill a color together with its shading. Hover with Pencil or mouse to preview first.',
   image: 'Choose an image, then drag it to move it; pinch, twist or drag the blue handle to resize and turn it. Touch outside the image (or Lock it) to turn the model. Apply projects it onto the surfaces facing you; see-through parts of a PNG keep the paint underneath, and a selection limits where it goes.',
   parts: 'Lines + folds: areas inside sculpted outlines (raised details keep their sides, engraved lines get their own strip), plus pieces like arms and legs split where they join. Shape: only where the surface folds. Tap a part to paint it; use Outline for details with no sculpted line.',
   soft: 'Soft brush shades toward the current color a little more each pass. Paint with the area\'s own color to fade shading back. Shading prints as a few mixes (Shade steps), finely speckled so the steps blend.',
@@ -2836,7 +2889,7 @@ const HINTS = {
 function refreshRows() {
   const tool = S.tool, show = (id, on) => { const el = $(id); if (el) el.style.display = on ? '' : 'none'; };
   show('rowImgMixes', tool === 'image' && S.imgColors === 'mix');
-  show('rowAngle', tool === 'fill' && S.edges && S.fillMode === 'solid');
+  show('rowAngle', tool === 'fill' && S.fillStop === 'angle' && S.fillMode === 'solid');
   show('rowEdges', tool === 'fill' && S.fillMode === 'solid');
   show('rowFillShade', tool === 'fill' && S.fillMode === 'solid');
   show('rowFlow', tool === 'brush' && S.brushMode === 'soft');
@@ -2846,6 +2899,7 @@ function refreshRows() {
   $('hint').textContent = tool === 'brush' && S.brushMode === 'soft' ? HINTS.soft : tool === 'fill' && S.fillMode === 'gradient' ? HINTS.gradient : HINTS[tool];
 }
 function selectTool(tool) {
+  lastFill = null; showFillBar();
   S.tool = tool;
   document.querySelectorAll('#toolSeg button').forEach(x => x.classList.toggle('on', x.dataset.tool === tool));
   document.querySelectorAll('#tools [data-for]').forEach(el => { el.style.display = el.dataset.for.split(' ').includes(tool) ? '' : 'none'; });
@@ -2868,8 +2922,9 @@ $('stream').oninput = e => { S.stream = +e.target.value; $('streamVal').textCont
 $('stream').value = S.stream; $('streamVal').textContent = S.stream + '%';
 $('bStream').oninput = e => { S.brushStream = +e.target.value; $('bStreamVal').textContent = S.brushStream + '%'; store('labcraft.brushStream', S.brushStream); };
 $('bStream').value = S.brushStream; $('bStreamVal').textContent = S.brushStream + '%';
-$('tEdges').classList.toggle('on', S.edges);
-$('tEdges').onclick = e => { S.edges = !S.edges; store('labcraft.edges', S.edges); e.currentTarget.classList.toggle('on', S.edges); refreshRows(); clearPreview(); };
+$('bFillLess').onclick = () => resizeFill(-1);
+$('bFillMore').onclick = () => resizeFill(1);
+$('bFillDone').onclick = () => { lastFill = null; showFillBar(); };
 const segPick = (id, attr, key, after) => {
   const btns = document.querySelectorAll('#' + id + ' button');
   const set = v => { S[key] = v; store('labcraft.' + key, v); btns.forEach(x => x.classList.toggle('on', x.dataset[attr] === v)); refreshRows(); if (after) after(v); };
@@ -2877,7 +2932,8 @@ const segPick = (id, attr, key, after) => {
   btns.forEach(x => x.classList.toggle('on', x.dataset[attr] === S[key]));
 };
 segPick('brushModeSeg', 'b', 'brushMode', () => clearPreview());
-segPick('fillModeSeg', 'f', 'fillMode', () => clearPreview());
+segPick('fillModeSeg', 'f', 'fillMode', () => { lastFill = null; showFillBar(); clearPreview(); });
+segPick('fillStopSeg', 'e', 'fillStop', () => { lastFill = null; showFillBar(); clearPreview(); });
 $('flow').value = S.flow; $('flowVal').textContent = S.flow + '%';
 $('flow').oninput = e => { S.flow = +e.target.value; store('labcraft.flow', S.flow); $('flowVal').textContent = S.flow + '%'; };
 $('shSteps').value = S.shSteps; $('stepsVal').textContent = S.shSteps;
@@ -2940,6 +2996,7 @@ window.addEventListener('keydown', e => {
 
   else if (e.key === 'f') selectTool('fill');
   else if (e.key === 's' || e.key === 'r') selectTool('select');
+  else if ((e.key === '[' || e.key === ']') && S.tool === 'fill') resizeFill(e.key === ']' ? 1 : -1);
   else if (e.key === '[' || e.key === ']') { const v = Math.max(0.4, S.size * (e.key === ']' ? 1.2 : 1 / 1.2)); S.size = +v.toFixed(1); $('size').value = S.size; $('sizeVal').textContent = S.size + ' mm'; }
   else if (/^[1-9]$/.test(e.key) && +e.key <= S.palette.length) { S.slot = +e.key; renderPalette(); status(); }
 });

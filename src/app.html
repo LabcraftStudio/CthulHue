@@ -16,6 +16,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>CthulHue</title>
+<meta name="claude:search" content="Paint 3D models in the browser for multicolor 3D printing. Open an STL or 3MF, color it with brush, fill, image and selection tools, mix filament colors, and export a painted 3MF for the slicer. A 3D view with a tool panel on the left and filaments on the right.">
 <link rel="icon" href="data:,">
 <script>try{var t=JSON.parse(localStorage.getItem("labcraft.theme")||"null");if(t==="dark")document.documentElement.dataset.theme="dark";}catch(e){}</script>
 <style>
@@ -162,11 +163,11 @@ input[type=range]{width:100%;height:30px;accent-color:var(--accent)}
 
 #checkbar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(56px + env(safe-area-inset-bottom));z-index:6;display:none;gap:8px;align-items:center;background:#1e1d1b;color:#fff;border-radius:999px;padding:6px 6px 6px 16px;box-shadow:var(--shadow);font-size:14px}
 #checkbar.open{display:flex}
-#selbar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(52px + env(safe-area-inset-bottom));z-index:6;display:none;gap:4px;align-items:center;flex-wrap:wrap;justify-content:center;max-width:calc(100% - 24px);background:#1e1d1b;color:#fff;border-radius:18px;padding:6px 6px 6px 14px;box-shadow:var(--shadow);font-size:13px}
-#selbar.open{display:flex}
-#selbar .btn{background:#3a3834;color:#fff;min-height:38px;padding:6px 12px;font-size:13px}
-#selbar .btn:hover{background:#4a4843}
-#selbar .dot{width:16px;height:16px;border:1.5px solid var(--field)}
+#selbar,#fillbar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(52px + env(safe-area-inset-bottom));z-index:6;display:none;gap:4px;align-items:center;flex-wrap:wrap;justify-content:center;max-width:calc(100% - 24px);background:#1e1d1b;color:#fff;border-radius:18px;padding:6px 6px 6px 14px;box-shadow:var(--shadow);font-size:13px}
+#selbar.open,#fillbar.open{display:flex}
+#selbar .btn,#fillbar .btn{background:#3a3834;color:#fff;min-height:38px;padding:6px 12px;font-size:13px}
+#selbar .btn:hover,#fillbar .btn:hover{background:#4a4843}
+#selbar .dot,#fillbar .dot{width:16px;height:16px;border:1.5px solid var(--field)}
 #selInfo{margin-right:6px;white-space:nowrap}
 #checkbar .btn{background:#3a3834;color:#fff;min-height:36px;padding:6px 14px}
 
@@ -293,7 +294,7 @@ input::placeholder,textarea::placeholder{color:#8a8f98;-webkit-text-fill-color:#
   .palhint{display:none}
   .mixbtn{width:auto;flex:none;margin:0 0 0 4px;padding:6px 14px;white-space:nowrap;min-height:44px}
   #toast{top:calc(140px + env(safe-area-inset-top))}
-  #selbar,#checkbar{bottom:auto;top:calc(136px + env(safe-area-inset-top))}
+  #selbar,  #fillbar,#checkbar{bottom:auto;top:calc(136px + env(safe-area-inset-top))}
   .seg button{font-size:11px}
   #palette{width:auto;left:12px;top:calc(78px + env(safe-area-inset-top));max-height:none;display:flex;overflow-x:auto;padding:4px}
   #palette h3{display:none}
@@ -303,8 +304,8 @@ input::placeholder,textarea::placeholder{color:#8a8f98;-webkit-text-fill-color:#
 }
 
 :root[data-theme=dark] .btn.primary:hover{background:#5fc4bd}
-:root[data-theme=dark] #toast,:root[data-theme=dark] #checkbar,:root[data-theme=dark] #selbar{background:#33343a;box-shadow:0 0 0 1px #4a4b51,var(--shadow)}
-:root[data-theme=dark] #selbar .btn,:root[data-theme=dark] #checkbar .btn{background:#45464d}
+:root[data-theme=dark] #toast,:root[data-theme=dark] #checkbar,:root[data-theme=dark] #selbar,:root[data-theme=dark] #fillbar{background:#33343a;box-shadow:0 0 0 1px #4a4b51,var(--shadow)}
+:root[data-theme=dark] #selbar .btn,:root[data-theme=dark] #fillbar .btn,:root[data-theme=dark] #checkbar .btn{background:#45464d}
 #bOpen,#bPalette{padding-left:8px;padding-right:9px}
 #bUndo,#bFit,#bRedo{width:36px;padding:0;justify-content:center;position:relative}
 #undoN{position:absolute;right:3px;bottom:2px;font-size:10px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--muted)}
@@ -385,11 +386,11 @@ input::placeholder,textarea::placeholder{color:#8a8f98;-webkit-text-fill-color:#
   <div class="row" data-for="select"><label>Streamline <b id="streamVal">60%</b></label><input type="range" id="stream" min="0" max="100" step="5" value="60"></div>
   <div class="row" data-for="select"><label>Line detail <b id="detailVal">0.1 mm</b></label><input type="range" id="detail" min="0.1" max="2" step="0.05" value="0.1"></div>
   <div class="row" data-for="fill"><label>Fill</label><div class="seg2" id="fillModeSeg" style="width:100%"><button data-f="solid" style="flex:1">Solid</button><button data-f="gradient" style="flex:1">Gradient</button></div></div>
+  <div class="row" data-for="fill" id="rowEdges"><label>Fill stops at</label><div class="seg2" id="fillStopSeg" style="width:100%"><button data-e="color" style="flex:1">Color</button><button data-e="smart" style="flex:1">Smart</button><button data-e="angle" style="flex:1">Angle</button></div></div>
+  <div class="row" data-for="fill" id="rowAngle"><label>Edge angle <b id="angleVal">30°</b></label><input type="range" id="angle" min="1" max="89" step="1" value="30"></div>
   <div class="toggle" data-for="fill" id="rowSmoothGrad"><span>Smooth up/down (Bambu gradient)</span><button class="switch" id="tSmoothGrad" aria-label="Smooth up/down gradient"></button></div>
   <div class="row" data-for="brush fill" id="rowSteps"><label>Shade steps <b id="stepsVal">4</b></label><input type="range" id="shSteps" min="2" max="6" step="1" value="6"></div>
   <div class="toggle" data-for="fill" id="rowFillShade"><span>Shading counts as one color</span><button class="switch" id="tFillShade" aria-label="Fill a color together with its shading"></button></div>
-  <div class="toggle" data-for="fill" id="rowEdges"><span>Also stop at sharp edges</span><button class="switch" id="tEdges" aria-label="Stop at sharp edges"></button></div>
-  <div class="row" data-for="fill" id="rowAngle"><label>Edge angle <b id="angleVal">30°</b></label><input type="range" id="angle" min="1" max="89" step="1" value="30"></div>
   <div class="row" data-for="parts"><label>Split by</label><div class="seg2" id="splitSeg" style="width:100%"><button data-m="lines" class="on" style="flex:1">Lines + folds</button><button data-m="shape" style="flex:1">Shape</button></div></div>
   <div class="row" data-for="parts"><label>Number of parts <b id="partsVal">–</b></label><input type="range" id="partsN" min="2" max="40" step="1" value="8"></div>
   <div class="toggle" data-for="parts"><span>Show part outlines</span><button class="switch on" id="tShowParts" aria-label="Show parts"></button></div>
@@ -425,6 +426,7 @@ input::placeholder,textarea::placeholder{color:#8a8f98;-webkit-text-fill-color:#
   </div>
 </div>
 
+<div id="fillbar" role="group" aria-label="Fill size"><span id="fillInfo"></span><button class="btn" id="bFillLess" title="Smaller fill ([)">− Smaller</button><button class="btn" id="bFillMore" title="Bigger fill (])">+ Bigger</button><button class="btn" id="bFillDone" aria-label="Close">✕</button></div>
 <div id="selbar"><span id="selInfo"></span>
   <button class="btn" id="sPaint"><span class="dot" id="sDot"></span>Paint</button>
   <button class="btn" id="sGrow">Grow</button>
