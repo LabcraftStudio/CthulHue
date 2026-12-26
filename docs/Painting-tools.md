@@ -24,11 +24,6 @@ The **Tools** panel is on the left. Pick a tool at the top; the options below it
 - **Soft** shades toward the current color a little more with each pass. Paint over shading with the area's own color to fade it back.
   - **Strength per pass**: how much each pass shades.
   - **Shade steps** (2 to 6): how many in-between mixes the shading uses. More steps blend more smoothly but add more mixes to your palette.
-- **Edge** fixes the edge between two colors. Draw a line where the edge should be, starting and ending near the old one, and the two colors move to meet it.
-  - Draw all the way around to redraw a whole shape, like an eye.
-  - It works on the two colors nearest your line. Other colors stay as they are, and so does anything outside a selection. The filament you have picked doesn't matter.
-  - End your line right at the old edge. If it stops short, CthulHue joins it straight across, which can leave a small corner.
-  - It has its own **Streamline** setting, shared with Select. With Symmetry on, the matching edge on the other side moves too.
 - **Brush size**: in millimeters on the model. On a keyboard, `[` and `]` make it smaller and bigger.
 - **Streamline**: smooths out hand wobble, so lines and curves come out cleaner. The paint trails a little behind the Pencil and catches up when you lift. Higher is smoother; 0% paints right under the tip.
 - **Pencil pressure**: press harder for a bigger brush.
@@ -46,6 +41,11 @@ Soft shading prints as real mixed colors arranged in a fine pattern. See [Filame
 - **Gradient**: start on a color and drag. That color area shades from its own color where you start to the current color where you lift.
   - **Shade steps** works as for the Soft brush.
   - **Smooth up/down (Bambu gradient)**: instead of stepped mixes, Bambu Studio blends two plain filaments layer by layer from bottom to top. Bambu AMS only, and both colors must be plain filaments (not mixes).
+- **Fix edge** redraws the edge between two colors, for when a fill came out almost right. You can also open it from the bar after a Smart fill. Draw a line where the edge should be, starting and ending near the old one, and the two colors move to meet it.
+  - Draw all the way around to redraw a whole shape, like an eye.
+  - It works on the two colors nearest your line. Other colors stay as they are, and so does anything outside a selection. The filament you have picked doesn't matter.
+  - End your line right at the old edge. If it stops short, CthulHue joins it straight across, which can leave a small corner.
+  - It has its own **Streamline** setting, shared with Select. With Symmetry on, the matching edge on the other side moves too.
 
 ## Image
 

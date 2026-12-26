@@ -48,7 +48,7 @@ const S = {
   mesh: null, // {verts, tris, paint, wall, adj, normals, cent, area, nT}
   segs: [],   // outline segments, flat [ax,ay,az,bx,by,bz,...]; walls point into this (append-only)
   lines: [],  // outline polylines for display: Float32Array of xyz (already lifted off the surface)
-  fillStop: load('labcraft.fillStop', load('labcraft.edges', false) ? 'smart' : 'color'), fillShade: load('labcraft.fillShade', false), imgColors: load('labcraft.imgColors', 'mix'), imgMixes: load('labcraft.imgMixes', 8), imgDetail: load('labcraft.imgDetail', 0.5), imgOpacity: load('labcraft.imgOpacity', 55), brushMode: load('labcraft.brushMode', 'hard'), flow: load('labcraft.flow', 25), shSteps: load('labcraft.shSteps', 6), fillMode: load('labcraft.fillMode', 'solid'), smoothGrad: load('labcraft.smoothGrad', false), printer: load('labcraft.printer', 'bambu'), sym: 'off', symCtr: null, symSetting: false, symTaps: [], selMode: 'new', free: load('labcraft.free', false), creases: load('labcraft.creases', false), cavity: load('labcraft.cavity', false),
+  fillStop: load('labcraft.fillStop', load('labcraft.edges', false) ? 'smart' : 'color'), fillShade: load('labcraft.fillShade', false), imgColors: load('labcraft.imgColors', 'mix'), imgMixes: load('labcraft.imgMixes', 8), imgDetail: load('labcraft.imgDetail', 0.5), imgOpacity: load('labcraft.imgOpacity', 55), brushMode: load('labcraft.brushMode', 'hard') === 'soft' ? 'soft' : 'hard', flow: load('labcraft.flow', 25), shSteps: load('labcraft.shSteps', 6), fillMode: load('labcraft.fillMode', 'solid'), smoothGrad: load('labcraft.smoothGrad', false), printer: load('labcraft.printer', 'bambu'), sym: 'off', symCtr: null, symSetting: false, symTaps: [], selMode: 'new', free: load('labcraft.free', false), creases: load('labcraft.creases', false), cavity: load('labcraft.cavity', false),
   slot: 1, tool: 'brush', size: 3, angle: 30, detail: 0.35, lineDetail: 0.1, stream: load('labcraft.stream', 60), brushStream: load('labcraft.brushStream', 25), pressure: true, finger: false,
   parts: null, partsMethod: 'lines', showParts: true, sel: null, step: 1, smooth: 2,
   undo: [], redo: [], name: 'Painted model', checking: false,
@@ -1171,7 +1171,7 @@ function setSymSetting(on) {
   if (on) toast('Tap the model where the mirror should go, or tap two matching spots (like both eyes) to put it halfway between them.', 6000);
 }
 function updateSymPlane() {
-  const show = S.sym !== 'off' && S.home && ['brush', 'outline', 'select'].includes(S.tool);
+  const show = S.sym !== 'off' && S.home && (['brush', 'outline', 'select'].includes(S.tool) || redrawOn());
   if (!show) { if (symPlane) symPlane.visible = false; return; }
   if (!symPlane) {
     symPlane = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: 0x2f6bff, transparent: true, opacity: 0.08, side: THREE.DoubleSide, depthWrite: false }));
@@ -2614,7 +2614,7 @@ function addSample(cx, cy) {
 }
 const baseColors = () => Uint8Array.from(S.mesh.paint, (_, t) => baseColorOf(t));
 /**
- * Prepare a line drawn with Brush > Edge: find the two colours it's about, and make it start and end on
+ * Prepare a line drawn with Fill > Fix edge: find the two colours it's about, and make it start and end on
  * their edge (cut off a bit that went past it, or carry on to it where the line stopped short).
  * @param {number[][]} poly Points on the model.
  * @returns {{poly: number[][], pair: number[]}|{why: string}}
@@ -2785,7 +2785,7 @@ async function finishStroke(kind) {
 
 // ---------------- pointer handling: Pencil/mouse paint, fingers navigate ----------------
 let painting = null;
-const redrawOn = () => S.tool === 'brush' && S.brushMode === 'edge'; // Brush > Edge: redraw a colour edge
+const redrawOn = () => S.tool === 'fill' && S.fillMode === 'edge'; // Fill > Fix edge: redraw a colour edge
 function isPaintPointer(e) {
   if (e.pointerType === 'pen') return true;
   if (e.pointerType === 'mouse') return e.button === 0 && !e.altKey;
@@ -2956,7 +2956,7 @@ for (const id of ['tools', 'palette']) {
 const HINTS = {
   brush: 'Pencil paints, fingers turn and zoom. Streamline smooths out hand wobble (higher = smoother; the paint trails the tip a little and catches up when you lift). With a mouse: left paints, right drag turns, shift + right drag pans.',
   outline: 'Draw a line on the model; Fill stops at it. End near where you started to close the shape. Streamline smooths out hand wobble (higher = smoother, slightly less exact). Smaller line detail = crisper color edge.',
-  fill: 'Tap a color to fill it. Fill only spreads over the color you tap, so other colors stay as they are. Smart also stops where the shape changes, like the edge of a hat or an eye; if it took too much or too little, tap Smaller or Bigger. Angle stops at folds sharper than the angle you set. Turn on "Shading counts as one color" to fill a color together with its shading. Hover with Pencil or mouse to preview first.',
+  fill: 'Tap a color to fill it. Fill only spreads over the color you tap, so other colors stay as they are. Smart also stops where the shape changes, like the edge of a hat or an eye; if it took too much or too little, tap Smaller or Bigger, and use Fix edge where its edge is a bit off. Angle stops at folds sharper than the angle you set. Turn on "Shading counts as one color" to fill a color together with its shading. Hover with Pencil or mouse to preview first.',
   image: 'Choose an image, then drag it to move it; pinch, twist or drag the blue handle to resize and turn it. Touch outside the image (or Lock it) to turn the model. Apply projects it onto the surfaces facing you; see-through parts of a PNG keep the paint underneath, and a selection limits where it goes.',
   parts: 'Lines + folds: areas inside sculpted outlines (raised details keep their sides, engraved lines get their own strip), plus pieces like arms and legs split where they join. Shape: only where the surface folds. Tap a part to paint it; use Outline for details with no sculpted line.',
   edge: 'Fix a color edge: draw the line where the edge should be, starting and ending near the old one. The two colors move to meet your line; other colors stay as they are. Draw all the way around to redraw a whole shape, like an eye. The filament you have picked doesn\'t matter here.',
@@ -2971,13 +2971,13 @@ function refreshRows() {
   show('rowAngle', tool === 'fill' && S.fillStop === 'angle' && S.fillMode === 'solid');
   show('rowEdges', tool === 'fill' && S.fillMode === 'solid');
   show('rowFillShade', tool === 'fill' && S.fillMode === 'solid');
-  for (const id of ['rowSize', 'rowBStream', 'rowPressure']) show(id, tool === 'brush' && S.brushMode !== 'edge');
-  show('rowStream', tool === 'select' || (tool === 'brush' && S.brushMode === 'edge'));
+  show('rowStream', tool === 'select' || redrawOn());
+  show('rowSym', ['brush', 'outline', 'select'].includes(tool) || redrawOn());
   show('rowFlow', tool === 'brush' && S.brushMode === 'soft');
   show('rowSteps', (tool === 'brush' && S.brushMode === 'soft') || (tool === 'fill' && S.fillMode === 'gradient'));
   show('rowSmoothGrad', tool === 'fill' && S.fillMode === 'gradient' && !isTC());
-  show('symPlace', ['brush', 'outline', 'select'].includes(tool) && S.sym !== 'off');
-  $('hint').textContent = tool === 'brush' && S.brushMode === 'soft' ? HINTS.soft : tool === 'brush' && S.brushMode === 'edge' ? HINTS.edge : tool === 'fill' && S.fillMode === 'gradient' ? HINTS.gradient : HINTS[tool];
+  show('symPlace', (['brush', 'outline', 'select'].includes(tool) || redrawOn()) && S.sym !== 'off');
+  $('hint').textContent = tool === 'brush' && S.brushMode === 'soft' ? HINTS.soft : redrawOn() ? HINTS.edge : tool === 'fill' && S.fillMode === 'gradient' ? HINTS.gradient : HINTS[tool];
 }
 function selectTool(tool) {
   lastFill = null; showFillBar();
@@ -2989,7 +2989,7 @@ function selectTool(tool) {
   if (S.sel && !['select', 'brush', 'fill', 'image'].includes(tool)) { const prev = selState(); endSel(); selStep(prev); }
   try { showDecal(); } catch (_) {}
   if (S.sel) { openSel(); updateSelOutline(); if (tool !== 'select') toast('Painting stays inside the selection. Tap Done to paint anywhere.', 3000); }
-  try { if (S.symSetting && !['brush', 'outline', 'select'].includes(tool)) setSymSetting(false); updateSymPlane(); } catch (_) {}
+  try { if (S.symSetting && !['brush', 'outline', 'select'].includes(tool) && !redrawOn()) setSymSetting(false); updateSymPlane(); } catch (_) {}
   refreshRows();
   if (S.mesh) { recolorAll(); if (tool === 'parts') ensureParts(); }
   updatePartsUI(); try { updatePartLines(); } catch (_) {}
@@ -3005,6 +3005,7 @@ $('bStream').oninput = e => { S.brushStream = +e.target.value; $('bStreamVal').t
 $('bStream').value = S.brushStream; $('bStreamVal').textContent = S.brushStream + '%';
 $('bFillLess').onclick = () => resizeFill(-1);
 $('bFillMore').onclick = () => resizeFill(1);
+$('bFillEdge').onclick = () => document.querySelector('#fillModeSeg [data-f=edge]').click();
 $('bFillDone').onclick = () => { lastFill = null; showFillBar(); };
 const segPick = (id, attr, key, after) => {
   const btns = document.querySelectorAll('#' + id + ' button');
@@ -3013,7 +3014,7 @@ const segPick = (id, attr, key, after) => {
   btns.forEach(x => x.classList.toggle('on', x.dataset[attr] === S[key]));
 };
 segPick('brushModeSeg', 'b', 'brushMode', () => clearPreview());
-segPick('fillModeSeg', 'f', 'fillMode', () => { lastFill = null; showFillBar(); clearPreview(); });
+segPick('fillModeSeg', 'f', 'fillMode', () => { lastFill = null; showFillBar(); clearPreview(); hideRing(); if (S.symSetting && !redrawOn()) setSymSetting(false); updateSymPlane(); });
 segPick('fillStopSeg', 'e', 'fillStop', () => { lastFill = null; showFillBar(); clearPreview(); });
 $('flow').value = S.flow; $('flowVal').textContent = S.flow + '%';
 $('flow').oninput = e => { S.flow = +e.target.value; store('labcraft.flow', S.flow); $('flowVal').textContent = S.flow + '%'; };
@@ -3078,7 +3079,7 @@ window.addEventListener('keydown', e => {
   else if (e.key === 'f') selectTool('fill');
   else if (e.key === 's' || e.key === 'r') selectTool('select');
   else if ((e.key === '[' || e.key === ']') && S.tool === 'fill') resizeFill(e.key === ']' ? 1 : -1);
-  else if ((e.key === '[' || e.key === ']') && !redrawOn()) { const v = Math.max(0.4, S.size * (e.key === ']' ? 1.2 : 1 / 1.2)); S.size = +v.toFixed(1); $('size').value = S.size; $('sizeVal').textContent = S.size + ' mm'; }
+  else if (e.key === '[' || e.key === ']') { const v = Math.max(0.4, S.size * (e.key === ']' ? 1.2 : 1 / 1.2)); S.size = +v.toFixed(1); $('size').value = S.size; $('sizeVal').textContent = S.size + ' mm'; }
   else if (/^[1-9]$/.test(e.key) && +e.key <= S.palette.length) { S.slot = +e.key; renderPalette(); status(); }
 });
 
