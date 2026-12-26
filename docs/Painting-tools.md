@@ -24,6 +24,11 @@ The **Tools** panel is on the left. Pick a tool at the top; the options below it
 - **Soft** shades toward the current color a little more with each pass. Paint over shading with the area's own color to fade it back.
   - **Strength per pass**: how much each pass shades.
   - **Shade steps** (2 to 6): how many in-between mixes the shading uses. More steps blend more smoothly but add more mixes to your palette.
+- **Edge** fixes the edge between two colors. Draw a line where the edge should be, starting and ending near the old one, and the two colors move to meet it.
+  - Draw all the way around to redraw a whole shape, like an eye.
+  - It works on the two colors nearest your line. Other colors stay as they are, and so does anything outside a selection. The filament you have picked doesn't matter.
+  - End your line right at the old edge. If it stops short, CthulHue joins it straight across, which can leave a small corner.
+  - It has its own **Streamline** setting, shared with Select. With Symmetry on, the matching edge on the other side moves too.
 - **Brush size**: in millimeters on the model. On a keyboard, `[` and `]` make it smaller and bigger.
 - **Streamline**: smooths out hand wobble, so lines and curves come out cleaner. The paint trails a little behind the Pencil and catches up when you lift. Higher is smoother; 0% paints right under the tip.
 - **Pencil pressure**: press harder for a bigger brush.

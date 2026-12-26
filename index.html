@@ -1805,7 +1805,25 @@ input::placeholder,textarea::placeholder{color:#8a8f98;-webkit-text-fill-color:#
    * @returns {number} How many triangles changed.
    */
   function lassoEdge(adj, tris, verts, normals, cent, segs, inside, seeds, maxDist) {
-    const nS = segs.length / 6; if (!nS || !seeds.length) return 0;
+    const { band, side } = lineBand(adj, tris, verts, normals, cent, segs, seeds, maxDist);
+    // which side is inside: the side most of the band's inside triangles are on
+    let v = 0; for (let i = 0; i < band.length; i++) v += inside[band[i]] ? side[i] : -side[i];
+    if (!v) return 0;
+    const inSign = v > 0 ? 1 : -1;
+    let changed = 0;
+    for (let i = 0; i < band.length; i++) { const want = side[i] === inSign ? 1 : 0; if (inside[band[i]] !== want) { inside[band[i]] = want; changed++; } }
+    return changed;
+  }
+
+  /**
+   * Triangles along a drawn line and the side of it each one's centre is on.
+   * @param {ArrayLike<number>} segs Line segments, 6 numbers each.
+   * @param {number[]} seeds Triangles the line passes through.
+   * @param {number} maxDist How far from the line to go (more if the strip's triangles are bigger).
+   * @returns {{band: number[], side: number[], seg: number[]}} side: 1 left, -1 right; seg: nearest segment.
+   */
+  function lineBand(adj, tris, verts, normals, cent, segs, seeds, maxDist) {
+    const nS = segs.length / 6; if (!nS || !seeds.length) return { band: [], side: [], seg: [] };
     let big = 0;
     for (const t of seeds) for (let e = 0; e < 3; e++) {
       const p = tris[t * 3 + e] * 3, q = tris[t * 3 + (e + 1) % 3] * 3;
@@ -1833,22 +1851,109 @@ input::placeholder,textarea::placeholder{color:#8a8f98;-webkit-text-fill-color:#
       }
       return best;
     };
-    const seen = new Set(), band = [], side = [];
+    const seen = new Set(), band = [], side = [], seg = [];
     const st = [];
     for (const t of seeds) if (!seen.has(t)) { seen.add(t); st.push(t); }
     while (st.length) {
       const t = st.pop(), s = nearest(t);
       if (s < 0) continue;
-      band.push(t); side.push(lineSide(t, s, segs, normals, cent));
+      band.push(t); side.push(lineSide(t, s, segs, normals, cent)); seg.push(s);
       for (let e = 0; e < 3; e++) { const n = adj[t * 3 + e]; if (n >= 0 && !seen.has(n)) { seen.add(n); st.push(n); } }
     }
-    // which side is inside: the side most of the band's inside triangles are on
-    let v = 0; for (let i = 0; i < band.length; i++) v += inside[band[i]] ? side[i] : -side[i];
-    if (!v) return 0;
-    const inSign = v > 0 ? 1 : -1;
-    let changed = 0;
-    for (let i = 0; i < band.length; i++) { const want = side[i] === inSign ? 1 : 0; if (inside[band[i]] !== want) { inside[band[i]] = want; changed++; } }
-    return changed;
+    return { band, side, seg };
+  }
+
+  // ---------- redraw an edge ----------
+  // Shortest walk over the surface (centre to centre) from some triangles, nearest first.
+  // visit(t, d, from, src) returns true to stop. from = triangle before t, src = which start it came from.
+  function surfaceWalk(adj, cent, starts, maxDist, enter, visit) {
+    const best = new Map(), H = []; // binary heap of [distance, triangle, from, start]
+    const push = x => { let i = H.length; H.push(x); while (i) { const p = (i - 1) >> 1; if (H[p][0] <= x[0]) break; H[i] = H[p]; i = p; } H[i] = x; };
+    const pop = () => { const top = H[0], x = H.pop(), n = H.length; if (n) { let i = 0; for (;;) { let k = 2 * i + 1; if (k >= n) break; if (k + 1 < n && H[k + 1][0] < H[k][0]) k++; if (H[k][0] >= x[0]) break; H[i] = H[k]; i = k; } H[i] = x; } return top; };
+    starts.forEach((t, i) => { if (!best.has(t)) { best.set(t, 0); push([0, t, -1, i]); } });
+    const done = new Set();
+    while (H.length) {
+      const [d, t, from, src] = pop(); if (done.has(t)) continue; done.add(t);
+      if (visit(t, d, from, src)) return;
+      for (let e = 0; e < 3; e++) {
+        const n = adj[t * 3 + e]; if (n < 0 || done.has(n) || !enter(n)) continue;
+        const q = d + Math.hypot(cent[n * 3] - cent[t * 3], cent[n * 3 + 1] - cent[t * 3 + 1], cent[n * 3 + 2] - cent[t * 3 + 2]);
+        if (q > maxDist || (best.has(n) && best.get(n) <= q)) continue;
+        best.set(n, q); push([q, n, t, src]);
+      }
+    }
+  }
+  /**
+   * Which two colours a line drawn near a colour edge is about: each start votes for the edge nearest to it.
+   * @param {ArrayLike<number>} col Colour per triangle. @param {number[]} starts Triangles along the line.
+   * @returns {number[]|null} The two colours, or null if there's no edge within maxDist.
+   */
+  function edgeColors(adj, cent, col, starts, maxDist) {
+    const votes = new Map(), voted = new Set(), uniq = new Set(starts).size;
+    surfaceWalk(adj, cent, starts, maxDist, () => true, (t, d, from, src) => {
+      if (voted.has(src)) return false;
+      for (let e = 0; e < 3; e++) {
+        const n = adj[t * 3 + e]; if (n < 0 || col[n] === col[t]) continue;
+        const k = Math.min(col[t], col[n]) + ',' + Math.max(col[t], col[n]);
+        votes.set(k, (votes.get(k) || 0) + 1); voted.add(src); break;
+      }
+      return voted.size >= uniq * 0.7;
+    });
+    let best = null; for (const [k, v] of votes) if (!best || v > best[1]) best = [k, v];
+    return best && best[0].split(',').map(Number);
+  }
+  /** Nearest place to triangle `t` where colours a and b meet: {t: triangle just across it, d}, or null. */
+  function nearestColorEdge(adj, cent, col, t, a, b, maxDist) {
+    let out = null;
+    if (col[t] !== a && col[t] !== b) return null;
+    surfaceWalk(adj, cent, [t], maxDist, n => col[n] === a || col[n] === b, (x, d, from) => {
+      if (from >= 0 && col[x] !== col[from]) { out = { t: x, d }; return true; }
+      return false;
+    });
+    return out;
+  }
+  /**
+   * Move the edge between colours a and b onto a drawn line. The line (which has to start and end on the
+   * old edge, or close on itself) cuts off pockets of each colour on the wrong side; those change colour.
+   * Which side is whose: the way round that changes the least.
+   * @param {ArrayLike<number>} segs The line. @param {number[]} seeds Triangles it passes through.
+   * @param {number} detail Triangle size along the line, mm. @param {boolean} closed
+   * @returns {{toA: number[], toB: number[], leak: boolean}} leak: some colour was still joined around the
+   *   line's end, so that part was left alone.
+   */
+  function redrawEdge(adj, tris, verts, normals, cent, area, col, a, b, segs, seeds, detail, closed) {
+    const { band, side, seg } = lineBand(adj, tris, verts, normals, cent, segs, seeds, detail * 1.5);
+    const sideOf = new Map(), nS = segs.length / 6, at = new Float64Array(nS + 1);
+    band.forEach((t, i) => sideOf.set(t, i));
+    for (let s = 0; s < nS; s++) { const o = s * 6; at[s + 1] = at[s] + Math.hypot(segs[o + 3] - segs[o], segs[o + 4] - segs[o + 1], segs[o + 5] - segs[o + 2]); }
+    const cut = (i, n) => { const j = sideOf.get(n); return j !== undefined && side[i] !== side[j]; };
+    const nearEnd = i => !closed && (at[seg[i]] < detail * 3 || at[nS] - at[seg[i] + 1] < detail * 3);
+    // the pieces of a and b that the line touches
+    const seen = new Uint8Array(col.length), parts = [];
+    for (const s of band) {
+      if (seen[s] || (col[s] !== a && col[s] !== b)) continue;
+      const c = [s]; seen[s] = 1; let ar = 0, left = 0, right = 0;
+      for (let h = 0; h < c.length; h++) {
+        const t = c[h], i = sideOf.get(t); ar += area[t];
+        for (let e = 0; e < 3; e++) {
+          const n = adj[t * 3 + e]; if (n < 0) continue;
+          if (i !== undefined && cut(i, n)) { if (!nearEnd(i)) { if (side[i] > 0) left++; else right++; } continue; }
+          if (!seen[n] && col[n] === col[s]) { seen[n] = 1; c.push(n); }
+        }
+      }
+      if (left + right) parts.push({ list: c, area: ar, isA: col[s] === a, left, right });
+    }
+    const touch = parts.reduce((x, p) => x + p.left + p.right, 0);
+    let leak = false; const L = [], R = [];
+    for (const p of parts) {
+      if (Math.min(p.left, p.right) > 0.15 * Math.max(p.left, p.right)) { if (p.left + p.right > touch * 0.1) leak = true; continue; } // scraps on the line don't count
+      (p.left > p.right ? L : R).push(p);
+    }
+    const wrong = aLeft => (aLeft ? L : R).filter(p => !p.isA).concat((aLeft ? R : L).filter(p => p.isA));
+    const sum = l => l.reduce((x, p) => x + p.area, 0), one = wrong(true), two = wrong(false), use = sum(one) <= sum(two) ? one : two;
+    const toA = [], toB = [];
+    for (const p of use) { const o = p.isA ? toB : toA; for (const t of p.list) o.push(t); }
+    return { toA, toB, leak };
   }
 
   // ---------- brush strokes as shapes ----------
@@ -2990,7 +3095,7 @@ input::placeholder,textarea::placeholder{color:#8a8f98;-webkit-text-fill-color:#
   }
 
   const api = { encodePaint, decodePaint, parseSTL, parse3MF, parsePalette, colorName, hexToRgb, weld, adjacency, faceData,
-    smartFill, fillMap, fillLevels, fillRegion, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, lassoEdge, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, refineAlongCapsLocal, refineNearLocal, subdivide, refineNear, pointTriDist2, build3MF,
+    smartFill, fillMap, fillLevels, fillRegion, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, lassoEdge, edgeColors, nearestColorEdge, redrawEdge, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, refineAlongCapsLocal, refineNearLocal, subdivide, refineNear, pointTriDist2, build3MF,
     hexToLab, nearestSlot, segmentParts, segmentLines, suggestLineParts, segmentCombined, suggestCombined, partLabels, suggestParts, growSel, shrinkSel, boundaryChains, cleanEdges, addMix, editMix, deleteSlot, mixKey, addPhysical, permuteFilaments, physicalCount, capsInfo, insideCaps, refineAlongCaps, ditherValue, shadeThreshold, FILAMENT_KEYS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.LabCore = api;
@@ -4182,12 +4287,12 @@ window.SNORCA_TEMPLATE={"[Content_Types].xml": "<?xml version=\"1.0\" encoding=\
   <div class="row" data-for="image" id="rowImgMixes"><label>Up to <b id="imgMixVal">8</b> new mixes</label><input type="range" id="imgMixes" min="1" max="20" step="1" value="8"></div>
   <div class="row" data-for="image"><button class="btn primary" id="bImgApply" style="width:100%;justify-content:center" disabled>Apply to model</button></div>
   <div class="row" data-for="select"><label>Shapes</label><div class="seg2" id="selModeSeg" style="width:100%"><button data-m="new" class="on" style="flex:.8">New</button><button data-m="add" style="flex:1">+ Add</button><button data-m="sub" style="flex:1.3;white-space:nowrap">− Subtract</button></div></div>
-  <div class="row" data-for="brush"><label>Brush</label><div class="seg2" id="brushModeSeg" style="width:100%"><button data-b="hard" style="flex:1">Hard</button><button data-b="soft" style="flex:1">Soft</button></div></div>
+  <div class="row" data-for="brush"><label>Brush</label><div class="seg2" id="brushModeSeg" style="width:100%"><button data-b="hard" style="flex:1">Hard</button><button data-b="soft" style="flex:1">Soft</button><button data-b="edge" style="flex:1" title="Redraw a color edge">Edge</button></div></div>
   <div class="row" data-for="brush" id="rowFlow"><label>Strength per pass <b id="flowVal">40%</b></label><input type="range" id="flow" min="5" max="100" step="5" value="40"></div>
-  <div class="row" data-for="brush"><label>Brush size <b id="sizeVal">3 mm</b></label><input type="range" id="size" min="0.4" max="30" step="0.1" value="3"></div>
-  <div class="row" data-for="brush"><label>Streamline <b id="bStreamVal">25%</b></label><input type="range" id="bStream" min="0" max="100" step="5" value="25"></div>
-  <div class="toggle" data-for="brush"><span>Pencil pressure</span><button class="switch on" id="tPressure" aria-label="Pencil pressure"></button></div>
-  <div class="row" data-for="select"><label>Streamline <b id="streamVal">60%</b></label><input type="range" id="stream" min="0" max="100" step="5" value="60"></div>
+  <div class="row" data-for="brush" id="rowSize"><label>Brush size <b id="sizeVal">3 mm</b></label><input type="range" id="size" min="0.4" max="30" step="0.1" value="3"></div>
+  <div class="row" data-for="brush" id="rowBStream"><label>Streamline <b id="bStreamVal">25%</b></label><input type="range" id="bStream" min="0" max="100" step="5" value="25"></div>
+  <div class="toggle" data-for="brush" id="rowPressure"><span>Pencil pressure</span><button class="switch on" id="tPressure" aria-label="Pencil pressure"></button></div>
+  <div class="row" data-for="brush select" id="rowStream"><label>Streamline <b id="streamVal">60%</b></label><input type="range" id="stream" min="0" max="100" step="5" value="60"></div>
   <div class="row" data-for="select"><label>Line detail <b id="detailVal">0.1 mm</b></label><input type="range" id="detail" min="0.1" max="2" step="0.05" value="0.1"></div>
   <div class="row" data-for="fill"><label>Fill</label><div class="seg2" id="fillModeSeg" style="width:100%"><button data-f="solid" style="flex:1">Solid</button><button data-f="gradient" style="flex:1">Gradient</button></div></div>
   <div class="row" data-for="fill" id="rowEdges"><label>Fill stops at</label><div class="seg2" id="fillStopSeg" style="width:100%"><button data-e="color" style="flex:1">Color</button><button data-e="smart" style="flex:1">Smart</button><button data-e="angle" style="flex:1">Angle</button></div></div>
@@ -6956,7 +7061,8 @@ function hover(cx, cy) {
     const [x, y] = hoverPending; hoverPending = null;
     const hit = pick(x, y);
     if (!hit) { hideRing(); clearPreview(); return; }
-    if (S.tool === 'brush') { clearPreview(); placeRing(hit, S.size); }
+    if (redrawOn()) { clearPreview(); placeRing(hit, S.diag / 150); }
+    else if (S.tool === 'brush') { clearPreview(); placeRing(hit, S.size); }
     else if (S.tool === 'outline') { clearPreview(); placeRing(hit, Math.max(S.detail, S.diag / 150)); }
     else if (S.tool === 'select' && S.sel) { hideRing(); clearPreview(); }
     else if (S.tool === 'parts' && !(S.parts && S.mesh.part)) { hideRing(); }
@@ -7036,16 +7142,56 @@ function addSample(cx, cy) {
   if (last && Math.hypot(last.x - hit.p.x, last.y - hit.p.y, last.z - hit.p.z) < S.lineDetail * 0.25) return;
   samples.push({ sx: cx, sy: cy, x: hit.p.x, y: hit.p.y, z: hit.p.z, nx: hit.n.x, ny: hit.n.y, nz: hit.n.z });
 }
+const baseColors = () => Uint8Array.from(S.mesh.paint, (_, t) => baseColorOf(t));
+/**
+ * Prepare a line drawn with Brush > Edge: find the two colours it's about, and make it start and end on
+ * their edge (cut off a bit that went past it, or carry on to it where the line stopped short).
+ * @param {number[][]} poly Points on the model.
+ * @returns {{poly: number[][], pair: number[]}|{why: string}}
+ */
+function fitToEdge(poly, closed) {
+  const m = S.mesh, col = baseColors(), at = [0];
+  for (let i = 1; i < poly.length; i++) at.push(at[i - 1] + Math.hypot(poly[i][0] - poly[i - 1][0], poly[i][1] - poly[i - 1][1], poly[i][2] - poly[i - 1][2]));
+  const len = at[at.length - 1], reach = Math.max(len * 0.6, S.diag * 0.03);
+  const T = poly.map(p => surfaceHit(p[0], p[1], p[2]).t);
+  const starts = []; for (let i = 0; i <= 24; i++) starts.push(T[Math.round(i / 24 * (T.length - 1))]);
+  const pair = C.edgeColors(m.adj, m.cent, col, starts, reach);
+  if (!pair) return { why: 'There\'s no color edge near that line. Draw along an edge between two colors.' };
+  if (closed) return { poly, pair };
+  const [a, b] = pair, cross = [];
+  for (let i = 0; i + 1 < T.length; i++) if (col[T[i]] !== col[T[i + 1]] && (col[T[i]] === a || col[T[i]] === b) && (col[T[i + 1]] === a || col[T[i + 1]] === b)) cross.push(i);
+  let from = 0, to = poly.length - 1; const add = [null, null];
+  for (const end of [0, 1]) {
+    const i = end ? poly.length - 1 : 0, x = C.nearestColorEdge(m.adj, m.cent, col, T[i], a, b, reach);
+    const c = cross.length ? (end ? cross[cross.length - 1] + 1 : cross[0]) : -1, tail = c < 0 ? Infinity : Math.abs(at[c] - at[i]);
+    if (c >= 0 && tail <= (x ? x.d * 1.7 : Infinity) + S.lineDetail * 2) { if (end) to = c; else from = c; }
+    else if (x) add[end] = x;
+    else return { why: 'The line has to start and end near the edge between two colors.' };
+  }
+  if (to - from < 2) return { why: 'Draw along the edge, not across it.' };
+  const out = poly.slice(from, to + 1);
+  const bridge = (p, x) => { // straight to the edge, along the surface
+    const q = [m.cent[x.t * 3], m.cent[x.t * 3 + 1], m.cent[x.t * 3 + 2]], n = Math.max(1, Math.ceil(x.d / (S.lineDetail * 2))), r = [];
+    for (let k = 1; k <= n; k++) { const h = surfaceHit(p[0] + (q[0] - p[0]) * k / n, p[1] + (q[1] - p[1]) * k / n, p[2] + (q[2] - p[2]) * k / n); if (h) r.push([h.x, h.y, h.z]); }
+    return r;
+  };
+  const pre = add[0] ? bridge(out[0], add[0]).reverse() : [], post = add[1] ? bridge(out[out.length - 1], add[1]) : [];
+  return { poly: pre.concat(out, post), pair };
+}
 async function finishOutline() { return finishStroke('outline'); }
 // Place a finished stroke on the model: smooth it, mirror it if symmetry is on, refine the mesh along it,
-// then either keep it as outline lines (kind 'outline') or use the enclosed area as a selection (kind 'lasso').
+// then keep it as outline lines (kind 'outline'), use the enclosed area as a selection (kind 'lasso') or move
+// the nearest colour edge onto it (kind 'edge').
 async function finishStroke(kind) {
   let pts = samples; samples = null;
   let closed = kind === 'lasso';
   if (strokeScreen && strokeScreen.length > 2 && pts && pts.length > 2) {
     const a0 = pts[0], z0 = pts[pts.length - 1];
     const sA = strokeScreen[0], sZ = strokeScreen[strokeScreen.length - 1];
-    if (!closed) closed = pts.length > 4 && (Math.hypot(a0.x - z0.x, a0.y - z0.y, a0.z - z0.z) < Math.max(S.lineDetail * 6, S.diag * 0.03) || Math.hypot(sA[0] - sZ[0], sA[1] - sZ[1]) < 40);
+    if (kind === 'edge') { // a small bump's ends are close together too, so a loop has to nearly touch
+      let len = 0; for (let i = 1; i < strokeScreen.length; i++) len += Math.hypot(strokeScreen[i][0] - strokeScreen[i - 1][0], strokeScreen[i][1] - strokeScreen[i - 1][1]);
+      closed = Math.hypot(sA[0] - sZ[0], sA[1] - sZ[1]) < Math.min(25, len * 0.12);
+    } else if (!closed) closed = pts.length > 4 && (Math.hypot(a0.x - z0.x, a0.y - z0.y, a0.z - z0.z) < Math.max(S.lineDetail * 6, S.diag * 0.03) || Math.hypot(sA[0] - sZ[0], sA[1] - sZ[1]) < 40);
     const sm = smoothStroke(strokeScreen, closed);
     const again = [];
     for (const [x, y] of sm) { const h = pick(x, y); if (h) again.push({ x: h.p.x, y: h.p.y, z: h.p.z }); }
@@ -7053,9 +7199,16 @@ async function finishStroke(kind) {
   }
   strokeScreen = null; brushPt = null;
   if (!pts || pts.length < (kind === 'lasso' ? 4 : 2)) { setLiveLine(null); endStroke(); return; }
-  const polys = [pts.map(p => [p.x, p.y, p.z])];
+  let polys = [pts.map(p => [p.x, p.y, p.z])];
   let mirrorMissed = false;
   if (S.sym !== 'off' && S.home) { const mp = mirrorPoly(polys[0]); if (mp) polys.push(mp); else mirrorMissed = true; }
+  let pairs = null;
+  if (kind === 'edge') {
+    const fits = polys.map(p => fitToEdge(p, closed));
+    if (!fits[0].poly) { setLiveLine(null); strokeBefore = null; toast(fits[0].why, 5000); return; }
+    if (fits[1] && !fits[1].poly) { fits.pop(); mirrorMissed = true; }
+    polys = fits.map(f => f.poly); pairs = fits.map(f => f.pair);
+  }
   // 1. refine the mesh along the line(s) so the colour edge can follow them
   const flat = [];
   for (const poly of polys) {
@@ -7065,7 +7218,7 @@ async function finishStroke(kind) {
       flat.push(p[0], p[1], p[2]); lp = p;
     }
   }
-  toast(kind === 'lasso' ? 'Fitting the shape…' : 'Fitting the outline…', 20000);
+  toast(kind === 'edge' ? 'Moving the edge…' : kind === 'lasso' ? 'Fitting the shape…' : 'Fitting the outline…', 20000);
   await new Promise(r => setTimeout(r, 20));
   const m0 = S.mesh, oldSel = S.sel;
   const carry = [m0.paint, m0.wall].concat(m0.part ? [m0.part] : []).concat(oldSel ? [oldSel.mask] : []);
@@ -7109,6 +7262,31 @@ async function finishStroke(kind) {
     toast(msgs.join(' '), 4500);
     return;
   }
+  if (kind === 'edge') {
+    // 3. what the line cut off on the wrong side of it takes the other colour
+    let moved = 0, leak = false; const done = [];
+    chains.forEach((hits, k) => {
+      const segs = [], seeds = [], [a, b] = pairs[k], col = baseColors();
+      for (let i = 0; i < hits.length - 1; i++) {
+        const A = hits[i], B = hits[i + 1];
+        segs.push(A.x, A.y, A.z, B.x, B.y, B.z);
+        const path = C.linkPath(m.adj, A.t, B.t, 6000); if (path) for (const t of path) seeds.push(t);
+      }
+      const r = C.redrawEdge(m.adj, m.tris, m.verts, m.normals, m.cent, m.area, col, a, b, segs, seeds, S.lineDetail, closed);
+      leak = leak || r.leak;
+      for (const [list, slot] of [[r.toA, a], [r.toB, b]]) for (const t of list) if (!prevMask || prevMask[t]) { m.paint[t] = slot; done.push(t); moved++; }
+    });
+    setLiveLine(null);
+    if (prevMask) { const list = []; for (let t = 0; t < prevMask.length; t++) if (prevMask[t]) list.push(t); S.sel = { mask: prevMask, list, color: oldSel.color }; }
+    if (!moved) { // nothing to keep: put the mesh back as it was
+      const b = strokeBefore; strokeBefore = null; if (S.mesh.verts !== b.verts) restore(b); else if (S.sel) openSel();
+      toast(leak ? 'That line doesn\'t cut the color off from the rest. Start and end it on the color edge.' : prevMask ? 'Nothing inside the selection needed to move.' : 'The edge is already there.', 4500); return;
+    }
+    for (const t of done) triColor(t, paintColor(t));
+    endStroke(); renderPalette(); status(); if (S.sel) { openSel(); updateSelOutline(); }
+    toast('Edge moved.' + (mirrorMissed ? ' (Not mirrored: there\'s no matching edge on the other side.)' : '') + (leak ? ' Part of the line didn\'t reach the edge, so that part was left.' : '') + (res.limited ? ' The mesh hit its size limit, so the edge is coarser here.' : ''), leak || mirrorMissed || res.limited ? 4500 : 1800);
+    return;
+  }
   // lasso: the area inside each closed shape
   let inside = [];
   for (const hits of chains) {
@@ -7137,6 +7315,7 @@ async function finishStroke(kind) {
 
 // ---------------- pointer handling: Pencil/mouse paint, fingers navigate ----------------
 let painting = null;
+const redrawOn = () => S.tool === 'brush' && S.brushMode === 'edge'; // Brush > Edge: redraw a colour edge
 function isPaintPointer(e) {
   if (e.pointerType === 'pen') return true;
   if (e.pointerType === 'mouse') return e.button === 0 && !e.altKey;
@@ -7159,7 +7338,10 @@ view.addEventListener('pointerdown', e => {
   clearPreview();
   if (S.symSetting) { setMirrorFromTap(hit.p); return; }
   beginStroke();
-  if (S.tool === 'brush' || S.tool === 'outline') {
+  if (redrawOn()) {
+    painting = { id: e.pointerId, last: [e.clientX, e.clientY], touch: e.pointerType === 'touch', lasso: true, redraw: true, moved: false, sx: e.clientX, sy: e.clientY };
+    try { view.setPointerCapture(e.pointerId); } catch (_) {}
+  } else if (S.tool === 'brush' || S.tool === 'outline') {
     painting = { id: e.pointerId, last: [e.clientX, e.clientY], touch: e.pointerType === 'touch' };
     if (S.tool === 'brush') {
       if (S.brushStream > 0) { painting.sp = [e.clientX, e.clientY]; painting.r = radiusFor(e); }
@@ -7237,9 +7419,10 @@ function stopPaint(e) {
   const lastXY = painting.last, was = painting;
   painting = null;
   if (was.lasso) {
+    if (!was.moved && was.redraw) { strokeBefore = null; return; }
     if (!was.moved) { strokeBefore = null; selectAt(was.hitT); return; }
     if (brushPt && lastXY) streamCatchUp(lastXY[0], lastXY[1]);
-    finishStroke('lasso'); return;
+    finishStroke(was.redraw ? 'edge' : 'lasso'); return;
   }
   if (was.grad) { if (was.grad.p1) drawGradient(was.grad); finishGradient(was.grad); return; }
   if (S.tool === 'outline' && brushPt && lastXY) streamCatchUp(lastXY[0], lastXY[1]);
@@ -7306,6 +7489,7 @@ const HINTS = {
   fill: 'Tap a color to fill it. Fill only spreads over the color you tap, so other colors stay as they are. Smart also stops where the shape changes, like the edge of a hat or an eye; if it took too much or too little, tap Smaller or Bigger. Angle stops at folds sharper than the angle you set. Turn on "Shading counts as one color" to fill a color together with its shading. Hover with Pencil or mouse to preview first.',
   image: 'Choose an image, then drag it to move it; pinch, twist or drag the blue handle to resize and turn it. Touch outside the image (or Lock it) to turn the model. Apply projects it onto the surfaces facing you; see-through parts of a PNG keep the paint underneath, and a selection limits where it goes.',
   parts: 'Lines + folds: areas inside sculpted outlines (raised details keep their sides, engraved lines get their own strip), plus pieces like arms and legs split where they join. Shape: only where the surface folds. Tap a part to paint it; use Outline for details with no sculpted line.',
+  edge: 'Fix a color edge: draw the line where the edge should be, starting and ending near the old one. The two colors move to meet your line; other colors stay as they are. Draw all the way around to redraw a whole shape, like an eye. The filament you have picked doesn\'t matter here.',
   soft: 'Soft brush shades toward the current color a little more each pass. Paint with the area\'s own color to fade shading back. Shading prints as a few mixes (Shade steps), finely speckled so the steps blend.',
   gradient: 'Start on a color and drag: that color area (only that color) shades from its own color where you start to the current color where you lift. With a selection, only that color inside the selection. Smooth up/down lets Bambu Studio blend layer by layer (plain filaments only, bottom-to-top).',
   select: 'Tap a color area to select it, or draw around an area to select a shape (Streamline smooths your stroke). Use + Add / − Subtract to build a shape from several strokes, then Paint fills it, or switch to Brush or Fill to paint inside it.',
@@ -7317,11 +7501,13 @@ function refreshRows() {
   show('rowAngle', tool === 'fill' && S.fillStop === 'angle' && S.fillMode === 'solid');
   show('rowEdges', tool === 'fill' && S.fillMode === 'solid');
   show('rowFillShade', tool === 'fill' && S.fillMode === 'solid');
+  for (const id of ['rowSize', 'rowBStream', 'rowPressure']) show(id, tool === 'brush' && S.brushMode !== 'edge');
+  show('rowStream', tool === 'select' || (tool === 'brush' && S.brushMode === 'edge'));
   show('rowFlow', tool === 'brush' && S.brushMode === 'soft');
   show('rowSteps', (tool === 'brush' && S.brushMode === 'soft') || (tool === 'fill' && S.fillMode === 'gradient'));
   show('rowSmoothGrad', tool === 'fill' && S.fillMode === 'gradient' && !isTC());
   show('symPlace', ['brush', 'outline', 'select'].includes(tool) && S.sym !== 'off');
-  $('hint').textContent = tool === 'brush' && S.brushMode === 'soft' ? HINTS.soft : tool === 'fill' && S.fillMode === 'gradient' ? HINTS.gradient : HINTS[tool];
+  $('hint').textContent = tool === 'brush' && S.brushMode === 'soft' ? HINTS.soft : tool === 'brush' && S.brushMode === 'edge' ? HINTS.edge : tool === 'fill' && S.fillMode === 'gradient' ? HINTS.gradient : HINTS[tool];
 }
 function selectTool(tool) {
   lastFill = null; showFillBar();
@@ -7422,7 +7608,7 @@ window.addEventListener('keydown', e => {
   else if (e.key === 'f') selectTool('fill');
   else if (e.key === 's' || e.key === 'r') selectTool('select');
   else if ((e.key === '[' || e.key === ']') && S.tool === 'fill') resizeFill(e.key === ']' ? 1 : -1);
-  else if (e.key === '[' || e.key === ']') { const v = Math.max(0.4, S.size * (e.key === ']' ? 1.2 : 1 / 1.2)); S.size = +v.toFixed(1); $('size').value = S.size; $('sizeVal').textContent = S.size + ' mm'; }
+  else if ((e.key === '[' || e.key === ']') && !redrawOn()) { const v = Math.max(0.4, S.size * (e.key === ']' ? 1.2 : 1 / 1.2)); S.size = +v.toFixed(1); $('size').value = S.size; $('sizeVal').textContent = S.size + ' mm'; }
   else if (/^[1-9]$/.test(e.key) && +e.key <= S.palette.length) { S.slot = +e.key; renderPalette(); status(); }
 });
 

@@ -1470,7 +1470,25 @@
    * @returns {number} How many triangles changed.
    */
   function lassoEdge(adj, tris, verts, normals, cent, segs, inside, seeds, maxDist) {
-    const nS = segs.length / 6; if (!nS || !seeds.length) return 0;
+    const { band, side } = lineBand(adj, tris, verts, normals, cent, segs, seeds, maxDist);
+    // which side is inside: the side most of the band's inside triangles are on
+    let v = 0; for (let i = 0; i < band.length; i++) v += inside[band[i]] ? side[i] : -side[i];
+    if (!v) return 0;
+    const inSign = v > 0 ? 1 : -1;
+    let changed = 0;
+    for (let i = 0; i < band.length; i++) { const want = side[i] === inSign ? 1 : 0; if (inside[band[i]] !== want) { inside[band[i]] = want; changed++; } }
+    return changed;
+  }
+
+  /**
+   * Triangles along a drawn line and the side of it each one's centre is on.
+   * @param {ArrayLike<number>} segs Line segments, 6 numbers each.
+   * @param {number[]} seeds Triangles the line passes through.
+   * @param {number} maxDist How far from the line to go (more if the strip's triangles are bigger).
+   * @returns {{band: number[], side: number[], seg: number[]}} side: 1 left, -1 right; seg: nearest segment.
+   */
+  function lineBand(adj, tris, verts, normals, cent, segs, seeds, maxDist) {
+    const nS = segs.length / 6; if (!nS || !seeds.length) return { band: [], side: [], seg: [] };
     let big = 0;
     for (const t of seeds) for (let e = 0; e < 3; e++) {
       const p = tris[t * 3 + e] * 3, q = tris[t * 3 + (e + 1) % 3] * 3;
@@ -1498,22 +1516,109 @@
       }
       return best;
     };
-    const seen = new Set(), band = [], side = [];
+    const seen = new Set(), band = [], side = [], seg = [];
     const st = [];
     for (const t of seeds) if (!seen.has(t)) { seen.add(t); st.push(t); }
     while (st.length) {
       const t = st.pop(), s = nearest(t);
       if (s < 0) continue;
-      band.push(t); side.push(lineSide(t, s, segs, normals, cent));
+      band.push(t); side.push(lineSide(t, s, segs, normals, cent)); seg.push(s);
       for (let e = 0; e < 3; e++) { const n = adj[t * 3 + e]; if (n >= 0 && !seen.has(n)) { seen.add(n); st.push(n); } }
     }
-    // which side is inside: the side most of the band's inside triangles are on
-    let v = 0; for (let i = 0; i < band.length; i++) v += inside[band[i]] ? side[i] : -side[i];
-    if (!v) return 0;
-    const inSign = v > 0 ? 1 : -1;
-    let changed = 0;
-    for (let i = 0; i < band.length; i++) { const want = side[i] === inSign ? 1 : 0; if (inside[band[i]] !== want) { inside[band[i]] = want; changed++; } }
-    return changed;
+    return { band, side, seg };
+  }
+
+  // ---------- redraw an edge ----------
+  // Shortest walk over the surface (centre to centre) from some triangles, nearest first.
+  // visit(t, d, from, src) returns true to stop. from = triangle before t, src = which start it came from.
+  function surfaceWalk(adj, cent, starts, maxDist, enter, visit) {
+    const best = new Map(), H = []; // binary heap of [distance, triangle, from, start]
+    const push = x => { let i = H.length; H.push(x); while (i) { const p = (i - 1) >> 1; if (H[p][0] <= x[0]) break; H[i] = H[p]; i = p; } H[i] = x; };
+    const pop = () => { const top = H[0], x = H.pop(), n = H.length; if (n) { let i = 0; for (;;) { let k = 2 * i + 1; if (k >= n) break; if (k + 1 < n && H[k + 1][0] < H[k][0]) k++; if (H[k][0] >= x[0]) break; H[i] = H[k]; i = k; } H[i] = x; } return top; };
+    starts.forEach((t, i) => { if (!best.has(t)) { best.set(t, 0); push([0, t, -1, i]); } });
+    const done = new Set();
+    while (H.length) {
+      const [d, t, from, src] = pop(); if (done.has(t)) continue; done.add(t);
+      if (visit(t, d, from, src)) return;
+      for (let e = 0; e < 3; e++) {
+        const n = adj[t * 3 + e]; if (n < 0 || done.has(n) || !enter(n)) continue;
+        const q = d + Math.hypot(cent[n * 3] - cent[t * 3], cent[n * 3 + 1] - cent[t * 3 + 1], cent[n * 3 + 2] - cent[t * 3 + 2]);
+        if (q > maxDist || (best.has(n) && best.get(n) <= q)) continue;
+        best.set(n, q); push([q, n, t, src]);
+      }
+    }
+  }
+  /**
+   * Which two colours a line drawn near a colour edge is about: each start votes for the edge nearest to it.
+   * @param {ArrayLike<number>} col Colour per triangle. @param {number[]} starts Triangles along the line.
+   * @returns {number[]|null} The two colours, or null if there's no edge within maxDist.
+   */
+  function edgeColors(adj, cent, col, starts, maxDist) {
+    const votes = new Map(), voted = new Set(), uniq = new Set(starts).size;
+    surfaceWalk(adj, cent, starts, maxDist, () => true, (t, d, from, src) => {
+      if (voted.has(src)) return false;
+      for (let e = 0; e < 3; e++) {
+        const n = adj[t * 3 + e]; if (n < 0 || col[n] === col[t]) continue;
+        const k = Math.min(col[t], col[n]) + ',' + Math.max(col[t], col[n]);
+        votes.set(k, (votes.get(k) || 0) + 1); voted.add(src); break;
+      }
+      return voted.size >= uniq * 0.7;
+    });
+    let best = null; for (const [k, v] of votes) if (!best || v > best[1]) best = [k, v];
+    return best && best[0].split(',').map(Number);
+  }
+  /** Nearest place to triangle `t` where colours a and b meet: {t: triangle just across it, d}, or null. */
+  function nearestColorEdge(adj, cent, col, t, a, b, maxDist) {
+    let out = null;
+    if (col[t] !== a && col[t] !== b) return null;
+    surfaceWalk(adj, cent, [t], maxDist, n => col[n] === a || col[n] === b, (x, d, from) => {
+      if (from >= 0 && col[x] !== col[from]) { out = { t: x, d }; return true; }
+      return false;
+    });
+    return out;
+  }
+  /**
+   * Move the edge between colours a and b onto a drawn line. The line (which has to start and end on the
+   * old edge, or close on itself) cuts off pockets of each colour on the wrong side; those change colour.
+   * Which side is whose: the way round that changes the least.
+   * @param {ArrayLike<number>} segs The line. @param {number[]} seeds Triangles it passes through.
+   * @param {number} detail Triangle size along the line, mm. @param {boolean} closed
+   * @returns {{toA: number[], toB: number[], leak: boolean}} leak: some colour was still joined around the
+   *   line's end, so that part was left alone.
+   */
+  function redrawEdge(adj, tris, verts, normals, cent, area, col, a, b, segs, seeds, detail, closed) {
+    const { band, side, seg } = lineBand(adj, tris, verts, normals, cent, segs, seeds, detail * 1.5);
+    const sideOf = new Map(), nS = segs.length / 6, at = new Float64Array(nS + 1);
+    band.forEach((t, i) => sideOf.set(t, i));
+    for (let s = 0; s < nS; s++) { const o = s * 6; at[s + 1] = at[s] + Math.hypot(segs[o + 3] - segs[o], segs[o + 4] - segs[o + 1], segs[o + 5] - segs[o + 2]); }
+    const cut = (i, n) => { const j = sideOf.get(n); return j !== undefined && side[i] !== side[j]; };
+    const nearEnd = i => !closed && (at[seg[i]] < detail * 3 || at[nS] - at[seg[i] + 1] < detail * 3);
+    // the pieces of a and b that the line touches
+    const seen = new Uint8Array(col.length), parts = [];
+    for (const s of band) {
+      if (seen[s] || (col[s] !== a && col[s] !== b)) continue;
+      const c = [s]; seen[s] = 1; let ar = 0, left = 0, right = 0;
+      for (let h = 0; h < c.length; h++) {
+        const t = c[h], i = sideOf.get(t); ar += area[t];
+        for (let e = 0; e < 3; e++) {
+          const n = adj[t * 3 + e]; if (n < 0) continue;
+          if (i !== undefined && cut(i, n)) { if (!nearEnd(i)) { if (side[i] > 0) left++; else right++; } continue; }
+          if (!seen[n] && col[n] === col[s]) { seen[n] = 1; c.push(n); }
+        }
+      }
+      if (left + right) parts.push({ list: c, area: ar, isA: col[s] === a, left, right });
+    }
+    const touch = parts.reduce((x, p) => x + p.left + p.right, 0);
+    let leak = false; const L = [], R = [];
+    for (const p of parts) {
+      if (Math.min(p.left, p.right) > 0.15 * Math.max(p.left, p.right)) { if (p.left + p.right > touch * 0.1) leak = true; continue; } // scraps on the line don't count
+      (p.left > p.right ? L : R).push(p);
+    }
+    const wrong = aLeft => (aLeft ? L : R).filter(p => !p.isA).concat((aLeft ? R : L).filter(p => p.isA));
+    const sum = l => l.reduce((x, p) => x + p.area, 0), one = wrong(true), two = wrong(false), use = sum(one) <= sum(two) ? one : two;
+    const toA = [], toB = [];
+    for (const p of use) { const o = p.isA ? toB : toA; for (const t of p.list) o.push(t); }
+    return { toA, toB, leak };
   }
 
   // ---------- brush strokes as shapes ----------
@@ -2655,7 +2760,7 @@
   }
 
   const api = { encodePaint, decodePaint, parseSTL, parse3MF, parsePalette, colorName, hexToRgb, weld, adjacency, faceData,
-    smartFill, fillMap, fillLevels, fillRegion, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, lassoEdge, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, refineAlongCapsLocal, refineNearLocal, subdivide, refineNear, pointTriDist2, build3MF,
+    smartFill, fillMap, fillLevels, fillRegion, sameColorFill, nearestNonWall, segSide, lineSide, absorbWalls, lassoRegion, lassoEdge, edgeColors, nearestColorEdge, redrawEdge, cavityShade, creaseEdges, linkPath, brushSelect, findIslands, refineMarked, refineAlongCapsLocal, refineNearLocal, subdivide, refineNear, pointTriDist2, build3MF,
     hexToLab, nearestSlot, segmentParts, segmentLines, suggestLineParts, segmentCombined, suggestCombined, partLabels, suggestParts, growSel, shrinkSel, boundaryChains, cleanEdges, addMix, editMix, deleteSlot, mixKey, addPhysical, permuteFilaments, physicalCount, capsInfo, insideCaps, refineAlongCaps, ditherValue, shadeThreshold, FILAMENT_KEYS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.LabCore = api;

@@ -2531,7 +2531,8 @@ function hover(cx, cy) {
     const [x, y] = hoverPending; hoverPending = null;
     const hit = pick(x, y);
     if (!hit) { hideRing(); clearPreview(); return; }
-    if (S.tool === 'brush') { clearPreview(); placeRing(hit, S.size); }
+    if (redrawOn()) { clearPreview(); placeRing(hit, S.diag / 150); }
+    else if (S.tool === 'brush') { clearPreview(); placeRing(hit, S.size); }
     else if (S.tool === 'outline') { clearPreview(); placeRing(hit, Math.max(S.detail, S.diag / 150)); }
     else if (S.tool === 'select' && S.sel) { hideRing(); clearPreview(); }
     else if (S.tool === 'parts' && !(S.parts && S.mesh.part)) { hideRing(); }
@@ -2611,16 +2612,56 @@ function addSample(cx, cy) {
   if (last && Math.hypot(last.x - hit.p.x, last.y - hit.p.y, last.z - hit.p.z) < S.lineDetail * 0.25) return;
   samples.push({ sx: cx, sy: cy, x: hit.p.x, y: hit.p.y, z: hit.p.z, nx: hit.n.x, ny: hit.n.y, nz: hit.n.z });
 }
+const baseColors = () => Uint8Array.from(S.mesh.paint, (_, t) => baseColorOf(t));
+/**
+ * Prepare a line drawn with Brush > Edge: find the two colours it's about, and make it start and end on
+ * their edge (cut off a bit that went past it, or carry on to it where the line stopped short).
+ * @param {number[][]} poly Points on the model.
+ * @returns {{poly: number[][], pair: number[]}|{why: string}}
+ */
+function fitToEdge(poly, closed) {
+  const m = S.mesh, col = baseColors(), at = [0];
+  for (let i = 1; i < poly.length; i++) at.push(at[i - 1] + Math.hypot(poly[i][0] - poly[i - 1][0], poly[i][1] - poly[i - 1][1], poly[i][2] - poly[i - 1][2]));
+  const len = at[at.length - 1], reach = Math.max(len * 0.6, S.diag * 0.03);
+  const T = poly.map(p => surfaceHit(p[0], p[1], p[2]).t);
+  const starts = []; for (let i = 0; i <= 24; i++) starts.push(T[Math.round(i / 24 * (T.length - 1))]);
+  const pair = C.edgeColors(m.adj, m.cent, col, starts, reach);
+  if (!pair) return { why: 'There\'s no color edge near that line. Draw along an edge between two colors.' };
+  if (closed) return { poly, pair };
+  const [a, b] = pair, cross = [];
+  for (let i = 0; i + 1 < T.length; i++) if (col[T[i]] !== col[T[i + 1]] && (col[T[i]] === a || col[T[i]] === b) && (col[T[i + 1]] === a || col[T[i + 1]] === b)) cross.push(i);
+  let from = 0, to = poly.length - 1; const add = [null, null];
+  for (const end of [0, 1]) {
+    const i = end ? poly.length - 1 : 0, x = C.nearestColorEdge(m.adj, m.cent, col, T[i], a, b, reach);
+    const c = cross.length ? (end ? cross[cross.length - 1] + 1 : cross[0]) : -1, tail = c < 0 ? Infinity : Math.abs(at[c] - at[i]);
+    if (c >= 0 && tail <= (x ? x.d * 1.7 : Infinity) + S.lineDetail * 2) { if (end) to = c; else from = c; }
+    else if (x) add[end] = x;
+    else return { why: 'The line has to start and end near the edge between two colors.' };
+  }
+  if (to - from < 2) return { why: 'Draw along the edge, not across it.' };
+  const out = poly.slice(from, to + 1);
+  const bridge = (p, x) => { // straight to the edge, along the surface
+    const q = [m.cent[x.t * 3], m.cent[x.t * 3 + 1], m.cent[x.t * 3 + 2]], n = Math.max(1, Math.ceil(x.d / (S.lineDetail * 2))), r = [];
+    for (let k = 1; k <= n; k++) { const h = surfaceHit(p[0] + (q[0] - p[0]) * k / n, p[1] + (q[1] - p[1]) * k / n, p[2] + (q[2] - p[2]) * k / n); if (h) r.push([h.x, h.y, h.z]); }
+    return r;
+  };
+  const pre = add[0] ? bridge(out[0], add[0]).reverse() : [], post = add[1] ? bridge(out[out.length - 1], add[1]) : [];
+  return { poly: pre.concat(out, post), pair };
+}
 async function finishOutline() { return finishStroke('outline'); }
 // Place a finished stroke on the model: smooth it, mirror it if symmetry is on, refine the mesh along it,
-// then either keep it as outline lines (kind 'outline') or use the enclosed area as a selection (kind 'lasso').
+// then keep it as outline lines (kind 'outline'), use the enclosed area as a selection (kind 'lasso') or move
+// the nearest colour edge onto it (kind 'edge').
 async function finishStroke(kind) {
   let pts = samples; samples = null;
   let closed = kind === 'lasso';
   if (strokeScreen && strokeScreen.length > 2 && pts && pts.length > 2) {
     const a0 = pts[0], z0 = pts[pts.length - 1];
     const sA = strokeScreen[0], sZ = strokeScreen[strokeScreen.length - 1];
-    if (!closed) closed = pts.length > 4 && (Math.hypot(a0.x - z0.x, a0.y - z0.y, a0.z - z0.z) < Math.max(S.lineDetail * 6, S.diag * 0.03) || Math.hypot(sA[0] - sZ[0], sA[1] - sZ[1]) < 40);
+    if (kind === 'edge') { // a small bump's ends are close together too, so a loop has to nearly touch
+      let len = 0; for (let i = 1; i < strokeScreen.length; i++) len += Math.hypot(strokeScreen[i][0] - strokeScreen[i - 1][0], strokeScreen[i][1] - strokeScreen[i - 1][1]);
+      closed = Math.hypot(sA[0] - sZ[0], sA[1] - sZ[1]) < Math.min(25, len * 0.12);
+    } else if (!closed) closed = pts.length > 4 && (Math.hypot(a0.x - z0.x, a0.y - z0.y, a0.z - z0.z) < Math.max(S.lineDetail * 6, S.diag * 0.03) || Math.hypot(sA[0] - sZ[0], sA[1] - sZ[1]) < 40);
     const sm = smoothStroke(strokeScreen, closed);
     const again = [];
     for (const [x, y] of sm) { const h = pick(x, y); if (h) again.push({ x: h.p.x, y: h.p.y, z: h.p.z }); }
@@ -2628,9 +2669,16 @@ async function finishStroke(kind) {
   }
   strokeScreen = null; brushPt = null;
   if (!pts || pts.length < (kind === 'lasso' ? 4 : 2)) { setLiveLine(null); endStroke(); return; }
-  const polys = [pts.map(p => [p.x, p.y, p.z])];
+  let polys = [pts.map(p => [p.x, p.y, p.z])];
   let mirrorMissed = false;
   if (S.sym !== 'off' && S.home) { const mp = mirrorPoly(polys[0]); if (mp) polys.push(mp); else mirrorMissed = true; }
+  let pairs = null;
+  if (kind === 'edge') {
+    const fits = polys.map(p => fitToEdge(p, closed));
+    if (!fits[0].poly) { setLiveLine(null); strokeBefore = null; toast(fits[0].why, 5000); return; }
+    if (fits[1] && !fits[1].poly) { fits.pop(); mirrorMissed = true; }
+    polys = fits.map(f => f.poly); pairs = fits.map(f => f.pair);
+  }
   // 1. refine the mesh along the line(s) so the colour edge can follow them
   const flat = [];
   for (const poly of polys) {
@@ -2640,7 +2688,7 @@ async function finishStroke(kind) {
       flat.push(p[0], p[1], p[2]); lp = p;
     }
   }
-  toast(kind === 'lasso' ? 'Fitting the shape…' : 'Fitting the outline…', 20000);
+  toast(kind === 'edge' ? 'Moving the edge…' : kind === 'lasso' ? 'Fitting the shape…' : 'Fitting the outline…', 20000);
   await new Promise(r => setTimeout(r, 20));
   const m0 = S.mesh, oldSel = S.sel;
   const carry = [m0.paint, m0.wall].concat(m0.part ? [m0.part] : []).concat(oldSel ? [oldSel.mask] : []);
@@ -2684,6 +2732,31 @@ async function finishStroke(kind) {
     toast(msgs.join(' '), 4500);
     return;
   }
+  if (kind === 'edge') {
+    // 3. what the line cut off on the wrong side of it takes the other colour
+    let moved = 0, leak = false; const done = [];
+    chains.forEach((hits, k) => {
+      const segs = [], seeds = [], [a, b] = pairs[k], col = baseColors();
+      for (let i = 0; i < hits.length - 1; i++) {
+        const A = hits[i], B = hits[i + 1];
+        segs.push(A.x, A.y, A.z, B.x, B.y, B.z);
+        const path = C.linkPath(m.adj, A.t, B.t, 6000); if (path) for (const t of path) seeds.push(t);
+      }
+      const r = C.redrawEdge(m.adj, m.tris, m.verts, m.normals, m.cent, m.area, col, a, b, segs, seeds, S.lineDetail, closed);
+      leak = leak || r.leak;
+      for (const [list, slot] of [[r.toA, a], [r.toB, b]]) for (const t of list) if (!prevMask || prevMask[t]) { m.paint[t] = slot; done.push(t); moved++; }
+    });
+    setLiveLine(null);
+    if (prevMask) { const list = []; for (let t = 0; t < prevMask.length; t++) if (prevMask[t]) list.push(t); S.sel = { mask: prevMask, list, color: oldSel.color }; }
+    if (!moved) { // nothing to keep: put the mesh back as it was
+      const b = strokeBefore; strokeBefore = null; if (S.mesh.verts !== b.verts) restore(b); else if (S.sel) openSel();
+      toast(leak ? 'That line doesn\'t cut the color off from the rest. Start and end it on the color edge.' : prevMask ? 'Nothing inside the selection needed to move.' : 'The edge is already there.', 4500); return;
+    }
+    for (const t of done) triColor(t, paintColor(t));
+    endStroke(); renderPalette(); status(); if (S.sel) { openSel(); updateSelOutline(); }
+    toast('Edge moved.' + (mirrorMissed ? ' (Not mirrored: there\'s no matching edge on the other side.)' : '') + (leak ? ' Part of the line didn\'t reach the edge, so that part was left.' : '') + (res.limited ? ' The mesh hit its size limit, so the edge is coarser here.' : ''), leak || mirrorMissed || res.limited ? 4500 : 1800);
+    return;
+  }
   // lasso: the area inside each closed shape
   let inside = [];
   for (const hits of chains) {
@@ -2712,6 +2785,7 @@ async function finishStroke(kind) {
 
 // ---------------- pointer handling: Pencil/mouse paint, fingers navigate ----------------
 let painting = null;
+const redrawOn = () => S.tool === 'brush' && S.brushMode === 'edge'; // Brush > Edge: redraw a colour edge
 function isPaintPointer(e) {
   if (e.pointerType === 'pen') return true;
   if (e.pointerType === 'mouse') return e.button === 0 && !e.altKey;
@@ -2734,7 +2808,10 @@ view.addEventListener('pointerdown', e => {
   clearPreview();
   if (S.symSetting) { setMirrorFromTap(hit.p); return; }
   beginStroke();
-  if (S.tool === 'brush' || S.tool === 'outline') {
+  if (redrawOn()) {
+    painting = { id: e.pointerId, last: [e.clientX, e.clientY], touch: e.pointerType === 'touch', lasso: true, redraw: true, moved: false, sx: e.clientX, sy: e.clientY };
+    try { view.setPointerCapture(e.pointerId); } catch (_) {}
+  } else if (S.tool === 'brush' || S.tool === 'outline') {
     painting = { id: e.pointerId, last: [e.clientX, e.clientY], touch: e.pointerType === 'touch' };
     if (S.tool === 'brush') {
       if (S.brushStream > 0) { painting.sp = [e.clientX, e.clientY]; painting.r = radiusFor(e); }
@@ -2812,9 +2889,10 @@ function stopPaint(e) {
   const lastXY = painting.last, was = painting;
   painting = null;
   if (was.lasso) {
+    if (!was.moved && was.redraw) { strokeBefore = null; return; }
     if (!was.moved) { strokeBefore = null; selectAt(was.hitT); return; }
     if (brushPt && lastXY) streamCatchUp(lastXY[0], lastXY[1]);
-    finishStroke('lasso'); return;
+    finishStroke(was.redraw ? 'edge' : 'lasso'); return;
   }
   if (was.grad) { if (was.grad.p1) drawGradient(was.grad); finishGradient(was.grad); return; }
   if (S.tool === 'outline' && brushPt && lastXY) streamCatchUp(lastXY[0], lastXY[1]);
@@ -2881,6 +2959,7 @@ const HINTS = {
   fill: 'Tap a color to fill it. Fill only spreads over the color you tap, so other colors stay as they are. Smart also stops where the shape changes, like the edge of a hat or an eye; if it took too much or too little, tap Smaller or Bigger. Angle stops at folds sharper than the angle you set. Turn on "Shading counts as one color" to fill a color together with its shading. Hover with Pencil or mouse to preview first.',
   image: 'Choose an image, then drag it to move it; pinch, twist or drag the blue handle to resize and turn it. Touch outside the image (or Lock it) to turn the model. Apply projects it onto the surfaces facing you; see-through parts of a PNG keep the paint underneath, and a selection limits where it goes.',
   parts: 'Lines + folds: areas inside sculpted outlines (raised details keep their sides, engraved lines get their own strip), plus pieces like arms and legs split where they join. Shape: only where the surface folds. Tap a part to paint it; use Outline for details with no sculpted line.',
+  edge: 'Fix a color edge: draw the line where the edge should be, starting and ending near the old one. The two colors move to meet your line; other colors stay as they are. Draw all the way around to redraw a whole shape, like an eye. The filament you have picked doesn\'t matter here.',
   soft: 'Soft brush shades toward the current color a little more each pass. Paint with the area\'s own color to fade shading back. Shading prints as a few mixes (Shade steps), finely speckled so the steps blend.',
   gradient: 'Start on a color and drag: that color area (only that color) shades from its own color where you start to the current color where you lift. With a selection, only that color inside the selection. Smooth up/down lets Bambu Studio blend layer by layer (plain filaments only, bottom-to-top).',
   select: 'Tap a color area to select it, or draw around an area to select a shape (Streamline smooths your stroke). Use + Add / − Subtract to build a shape from several strokes, then Paint fills it, or switch to Brush or Fill to paint inside it.',
@@ -2892,11 +2971,13 @@ function refreshRows() {
   show('rowAngle', tool === 'fill' && S.fillStop === 'angle' && S.fillMode === 'solid');
   show('rowEdges', tool === 'fill' && S.fillMode === 'solid');
   show('rowFillShade', tool === 'fill' && S.fillMode === 'solid');
+  for (const id of ['rowSize', 'rowBStream', 'rowPressure']) show(id, tool === 'brush' && S.brushMode !== 'edge');
+  show('rowStream', tool === 'select' || (tool === 'brush' && S.brushMode === 'edge'));
   show('rowFlow', tool === 'brush' && S.brushMode === 'soft');
   show('rowSteps', (tool === 'brush' && S.brushMode === 'soft') || (tool === 'fill' && S.fillMode === 'gradient'));
   show('rowSmoothGrad', tool === 'fill' && S.fillMode === 'gradient' && !isTC());
   show('symPlace', ['brush', 'outline', 'select'].includes(tool) && S.sym !== 'off');
-  $('hint').textContent = tool === 'brush' && S.brushMode === 'soft' ? HINTS.soft : tool === 'fill' && S.fillMode === 'gradient' ? HINTS.gradient : HINTS[tool];
+  $('hint').textContent = tool === 'brush' && S.brushMode === 'soft' ? HINTS.soft : tool === 'brush' && S.brushMode === 'edge' ? HINTS.edge : tool === 'fill' && S.fillMode === 'gradient' ? HINTS.gradient : HINTS[tool];
 }
 function selectTool(tool) {
   lastFill = null; showFillBar();
@@ -2997,7 +3078,7 @@ window.addEventListener('keydown', e => {
   else if (e.key === 'f') selectTool('fill');
   else if (e.key === 's' || e.key === 'r') selectTool('select');
   else if ((e.key === '[' || e.key === ']') && S.tool === 'fill') resizeFill(e.key === ']' ? 1 : -1);
-  else if (e.key === '[' || e.key === ']') { const v = Math.max(0.4, S.size * (e.key === ']' ? 1.2 : 1 / 1.2)); S.size = +v.toFixed(1); $('size').value = S.size; $('sizeVal').textContent = S.size + ' mm'; }
+  else if ((e.key === '[' || e.key === ']') && !redrawOn()) { const v = Math.max(0.4, S.size * (e.key === ']' ? 1.2 : 1 / 1.2)); S.size = +v.toFixed(1); $('size').value = S.size; $('sizeVal').textContent = S.size + ' mm'; }
   else if (/^[1-9]$/.test(e.key) && +e.key <= S.palette.length) { S.slot = +e.key; renderPalette(); status(); }
 });
 
